@@ -1,0 +1,67 @@
+{
+  "repository": "https://github.com/cjpais/Handy",
+  "commit": "73cc8579cff74e97e08de9d86035a92e4335ff7f",
+  "license": "MIT",
+  "files": [
+    {
+      "path": "src/audio_toolkit/audio/utils.rs",
+      "upstream": "src-tauri/src/audio_toolkit/audio/utils.rs",
+      "sha256": "d69e310a8dc7edc8d26b8edfce5ea9325172407640537f6b6fc06228acf492de"
+    },
+    {
+      "path": "src/audio_toolkit/constants.rs",
+      "upstream": "src-tauri/src/audio_toolkit/constants.rs",
+      "sha256": "9caebc5dd58c76a6fd4ef215dfbd1390fe264d67cd89e195e970f0fb00503423"
+    },
+    {
+      "path": "src/audio_toolkit/cpu_engine.rs",
+      "upstream": "src-tauri/src/audio_toolkit/cpu_engine.rs",
+      "sha256": "51ef49481cc05c76cb409d7bd219524e51b31b51abe5ba5f8417e3436d7ee252"
+    },
+    {
+      "path": "src/audio_toolkit/vad/earshot.rs",
+      "upstream": "src-tauri/src/audio_toolkit/vad/earshot.rs",
+      "sha256": "f96aa48c1c326cc445a732d62db7062ad7146fe6ca923d86006b9ad1c6a77630"
+    },
+    {
+      "path": "src/audio_toolkit/vad/mod.rs",
+      "upstream": "src-tauri/src/audio_toolkit/vad/mod.rs",
+      "sha256": "1e0bba4719ab9337a682206913403ba8d4297c86be97e1447c3036e394d53e00"
+    },
+    {
+      "path": "src/audio_toolkit/vad/silero.rs",
+      "upstream": "src-tauri/src/audio_toolkit/vad/silero.rs",
+      "sha256": "7d9b28032a36a56623add021228271091d6fb474665b58d5f07741deb7370424"
+    },
+    {
+      "path": "src/audio_toolkit/vad/smoothed.rs",
+      "upstream": "src-tauri/src/audio_toolkit/vad/smoothed.rs",
+      "sha256": "f425b21aa40252b1a9dfe2e243b646d27e8a9c8c5eeafc267a946aae168b60b8"
+    },
+    {
+      "path": "src/engine_supervisor/mod.rs",
+      "upstream": "src-tauri/src/engine_supervisor/mod.rs",
+      "sha256": "7823cee371f8c87ae31da08b7231336b75b23dffbd168925b73f46eb531e50f8"
+    },
+    {
+      "path": "src/engine_supervisor/protocol.rs",
+      "upstream": "src-tauri/src/engine_supervisor/protocol.rs",
+      "sha256": "9ac42e3e3aa9aea156898124a1aa66350742660465fa32054c0f6bd90d6375e5"
+    },
+    {
+      "path": "src/engine_supervisor/supervisor.rs",
+      "upstream": "src-tauri/src/engine_supervisor/supervisor.rs",
+      "sha256": "ca04fd37091927931e57b786b2c2c0432289d2e61d316d2e949178dfe5228c7e"
+    },
+    {
+      "path": "src/engine_supervisor/worker.rs",
+      "upstream": "src-tauri/src/engine_supervisor/worker.rs",
+      "sha256": "7287133dd398122e28c5c159a5e348bac97881553654d770f916549adc9579dc"
+    },
+    {
+      "path": "src/memory.rs",
+      "upstream": "src-tauri/src/memory.rs",
+      "sha256": "deab81c55b7b70fbda5221ae2ada33e92451ce45702ab489e6e23d5c375666bc"
+    }
+  ]
+}
