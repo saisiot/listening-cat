@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="Assets/AppIcon/neva-listening.png" width="112" alt="귀에 앞발을 댄 고양이 앱 아이콘">
+  <img src="Assets/AppIcon/neva-listening.png" width="240" height="240" alt="낮말은고양이가듣고 — 고양이 앱 아이콘">
 </p>
 
 <h1 align="center">낮말은고양이가듣고</h1>
