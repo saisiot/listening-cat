@@ -148,5 +148,19 @@ final class WhisperRecordingTests: XCTestCase {
         XCTAssertTrue(streamResults.results.map(\.text).joined().contains("화요일"))
         XCTAssertEqual(streamResults.results.map(\.text), fileResults.results.map(\.text))
         XCTAssertTrue(streamResults.results.allSatisfy { $0.startMS >= 0 && $0.endMS <= Int64(Double(samples.count) / file.processingFormat.sampleRate * 1000) })
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("opus-file-speech-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try RecorderStore(root: root)
+        let session = try store.createSession(title: "Synthetic Opus speech")
+        let pcm = samples.map { Int16((max(-1, min(1, $0)) * 32_767).rounded()) }
+        let chunk = try store.appendAudio(sessionID: session.id, captureRunID: UUID(), sampleStart: 0,
+            sessionStartMS: 0, samples: pcm, sampleRate: Int(file.processingFormat.sampleRate), format: .opus)
+        XCTAssertEqual(chunk.verifiedAudioFormat, .opus)
+        let opusResults = WhisperUpdates()
+        try await AudioFileTranscriber.transcribe(url: root.appendingPathComponent(chunk.relativePath),
+            model: .turboQ8, helper: helper, onResult: { opusResults.append($0) }, onProgress: { _ in })
+        XCTAssertTrue(opusResults.results.map(\.text).joined().contains("화요일"))
+        XCTAssertTrue(opusResults.results.allSatisfy { $0.startMS >= 0 && $0.endMS <= chunk.durationMS })
     }
 }

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 import RecorderCore
@@ -61,6 +62,42 @@ final class BookmarkControllerTests: XCTestCase {
         await model.shutdown()
     }
 
+    @MainActor func testBookmarkTranscriptFileAndClipboardUseSameMarkdownWithoutTranscript() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("bookmark-share-\(UUID())")
+        let output = root.appendingPathExtension("md")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: output)
+        }
+        let session = try fixture(root: root, includesTranscript: false)
+        let model = CaptureSessionController(root: root)
+        let pasteboard = NSPasteboard(name: .init("bookmark-share-\(UUID())"))
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString("이전 복사", forType: .string))
+
+        await model.initialize()
+        await model.selectSession(session)
+        XCTAssertFalse(model.canShareBookmarkTranscript)
+        let copiedWithoutBookmark = await model.copyBookmarkTranscript(sessionID: session.id, to: pasteboard)
+        XCTAssertFalse(copiedWithoutBookmark)
+        XCTAssertEqual(pasteboard.string(forType: .string), "이전 복사")
+
+        await model.addBookmark(label: "합성 메모", atMS: 500)
+        XCTAssertTrue(model.canShareBookmarkTranscript)
+        XCTAssertFalse(model.canExportTranscript)
+        let exported = await model.exportBookmarkTranscript(sessionID: session.id, to: output)
+        XCTAssertTrue(exported)
+        XCTAssertTrue(model.bookmarkTranscriptMessage?.contains(output.lastPathComponent) == true)
+        let markdown = try String(contentsOf: output, encoding: .utf8)
+        XCTAssertTrue(markdown.contains("합성 메모"))
+        let copied = await model.copyBookmarkTranscript(sessionID: session.id, to: pasteboard)
+        XCTAssertTrue(copied)
+        XCTAssertEqual(pasteboard.string(forType: .string), markdown)
+        XCTAssertFalse(model.exportingTranscript)
+        await model.shutdown()
+    }
+
     @MainActor func testLiveQuickBookmarkKeepsCaptureRunningAndPersistsBeyondDurableTail() async throws {
         #if RECORDER_UI_TESTING
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("live-bookmark-\(UUID())")
@@ -83,6 +120,7 @@ final class BookmarkControllerTests: XCTestCase {
         XCTAssertFalse(model.busy)
         XCTAssertFalse(model.bookmarkBusy)
         XCTAssertEqual(try store.bookmarks(sessionID: session.id).map(\.id), [mark.id])
+        XCTAssertTrue(model.canShareBookmarkTranscript)
         XCTAssertEqual(try store.snapshot(session.id).recordedDurationMS, 1_000)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("read").path),
                        "A live marker must not force a full export while audio is arriving")
@@ -92,13 +130,15 @@ final class BookmarkControllerTests: XCTestCase {
         #endif
     }
 
-    private func fixture(root: URL) throws -> Session {
+    private func fixture(root: URL, includesTranscript: Bool = true) throws -> Session {
         let store = try RecorderStore(root: root)
         let session = try store.createSession(title: "합성 중요지점")
         _ = try store.appendAudio(sessionID: session.id, captureRunID: UUID(), sampleStart: 0,
             sessionStartMS: 0, samples: [Int16](repeating: 0, count: 16_000))
-        _ = try store.applyTranscript(TranscriptSegment(id: UUID(), sessionID: session.id, sourceRunID: UUID(),
-            revision: 1, orderKey: 0, startMS: 0, endMS: 1_000, text: "합성 전사", state: .final))
+        if includesTranscript {
+            _ = try store.applyTranscript(TranscriptSegment(id: UUID(), sessionID: session.id, sourceRunID: UUID(),
+                revision: 1, orderKey: 0, startMS: 0, endMS: 1_000, text: "합성 전사", state: .final))
+        }
         try store.transition(session.id, to: .ended, atMS: 1_000)
         return try store.session(session.id)
     }

@@ -30,11 +30,16 @@ final class RecorderViewTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(model.selectedSnapshot).gaps.isEmpty)
         XCTAssertTrue(model.playback.canPlay)
         XCTAssertFalse(model.playback.isPlaying, "Rendering a saved recording must not autoplay")
+        XCTAssertTrue(model.canCompressAudio)
+        if let path = ProcessInfo.processInfo.environment["RECORDER_LIBRARY_AUDIO_SNAPSHOT_PATH"] {
+            try writeSnapshot(host, to: path)
+        }
 
         await model.selectSession(textOnly)
         await render(host)
         XCTAssertFalse(model.playback.canPlay)
         XCTAssertNotNil(model.playback.errorMessage)
+        XCTAssertFalse(model.hasCompressibleAudio)
         XCTAssertEqual(model.segments.map(\.text), ["합성 전사만 있는 기록"])
         XCTAssertTrue(model.canExportTranscript)
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("export-ui-\(UUID()).md")
@@ -45,9 +50,7 @@ final class RecorderViewTests: XCTestCase {
         XCTAssertFalse(model.exportingTranscript)
         if let path = ProcessInfo.processInfo.environment["RECORDER_LIBRARY_SNAPSHOT_PATH"] {
             await render(host)
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
+            try writeSnapshot(host, to: path)
         }
 
         await model.trashRecords([textOnly.id])
@@ -97,6 +100,12 @@ final class RecorderViewTests: XCTestCase {
             }
         }
         XCTAssertGreaterThan(host.fittingSize.width, 0)
+    }
+
+    @MainActor private func writeSnapshot(_ host: NSHostingView<RecorderView>, to path: String) throws {
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
     }
 
     @MainActor func testResumeNeedsExistingRecordAndSelectedDevice() throws {

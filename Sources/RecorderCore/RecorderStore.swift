@@ -1,8 +1,13 @@
 import Foundation
 import Darwin
 
+private struct PreparedOpusCapture: Codable {
+    let opus: AudioChunk
+    let wav: AudioChunk
+}
+
 /// Single local writer. The process lock prevents recovery from interrupting a live recording.
-/// No microphone, networking, inference, or automatic deletion is performed by this store.
+/// This store does not access the microphone, network, or inference engines.
 public final class RecorderStore: @unchecked Sendable {
     public let root: URL
     private let db: Database
@@ -22,18 +27,22 @@ public final class RecorderStore: @unchecked Sendable {
     deinit { flock(processLock, LOCK_UN); close(processLock) }
     func locked<T>(_ body: () throws -> T) rethrows -> T { lock.lock(); defer { lock.unlock() }; return try body() }
     private func decode<T: Decodable>(_ type: T.Type, _ value: String) throws -> T { try JSONCodec.decode(type, from: Data(value.utf8)) }
+    private func lastEventSequence(_ id: UUID) throws -> Int64 {
+        Int64(try db.rows("SELECT COALESCE(MAX(seq),0) FROM events WHERE session_id=?", [id.uuidString])[0][0])!
+    }
     private func event(sessionID: UUID, kind: String, entityID: String, revision: Int = 1, payload: String) throws {
-        let next = Int64(try db.rows("SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE session_id=?", [sessionID.uuidString])[0][0])!
+        let next = try lastEventSequence(sessionID) + 1
         let value = ChangeEvent(eventID: UUID(), sessionID: sessionID, sequence: next, kind: kind, entityID: entityID, revision: revision, payloadJSON: payload, recordedAt: Date())
         try db.execute("INSERT INTO events(session_id,seq,event_id,payload) VALUES(?,?,?,?)", [sessionID.uuidString, String(next), value.eventID.uuidString, try JSONCodec.string(value)])
         try db.execute("INSERT INTO outbox(event_id) VALUES(?)", [value.eventID.uuidString])
     }
-    public func createSession(title: String, companyID: String = "unclassified", projectID: String = "unclassified") throws -> Session {
+    public func createSession(title: String, companyID: String = "unclassified", projectID: String = "unclassified",
+                              recordingFileFormat: RecordingFileFormat? = nil) throws -> Session {
         try locked {
             guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !companyID.isEmpty, !projectID.isEmpty else { throw RecorderError.invalid("Session metadata") }
             let sessions = try listSessions()
             guard !sessions.contains(where: { $0.captureState == .recording || $0.captureState == .paused }) else { throw RecorderError.conflict("Finish or recover the active session first") }
-            let session = Session(title: title, companyID: companyID, projectID: projectID)
+            let session = Session(title: title, companyID: companyID, projectID: projectID, recordingFileFormat: recordingFileFormat)
             try FileManager.default.createDirectory(at: audioDirectory(session.id), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try db.transaction {
                 let payload = try JSONCodec.string(session)
@@ -64,6 +73,40 @@ public final class RecorderStore: @unchecked Sendable {
                 }
             }
             return durations
+        }
+    }
+
+    public func compressedAudioSessionIDs() throws -> Set<UUID> {
+        Set(try recordingAudioFormats().compactMap { $0.value == .wav ? nil : $0.key })
+    }
+
+    /// Read format metadata without opening audio files or loading session snapshots.
+    public func recordingAudioFormats(sessionID: UUID? = nil) throws -> [UUID: RecordingAudioFormat] {
+        try locked {
+            let sessionFilter = sessionID == nil ? "" : " AND session_id = ?"
+            let rows = try db.rows("""
+                SELECT DISTINCT session_id, substr(json_extract(payload, '$.relativePath'), -3)
+                FROM chunks
+                WHERE json_extract(payload, '$.integrity') = 'verified'
+                  AND json_extract(payload, '$.relativePath') IN (
+                    'sessions/' || session_id || '/audio/' || id || '.wav',
+                    'sessions/' || session_id || '/audio/' || id || '.caf'
+                  )\(sessionFilter)
+                """, sessionID.map { [$0.uuidString] } ?? [])
+            return try rows.reduce(into: [:]) { formats, row in
+                guard let id = UUID(uuidString: row[0]) else { throw RecorderError.invalid("Audio session identity") }
+                let format: RecordingAudioFormat = row[1] == "wav" ? .wav : .opus
+                formats[id] = formats[id]?.combining(format) ?? format
+            }
+        }
+    }
+
+    public func recordedDuration(for id: UUID) throws -> Int64 {
+        try locked {
+            try allChunks(id).reduce(into: Int64(0)) { duration, chunk in
+                try validateChunkMetadata(chunk)
+                if chunk.integrity == "verified" { duration = try addingTime(duration, chunk.durationMS) }
+            }
         }
     }
 
@@ -143,20 +186,22 @@ public final class RecorderStore: @unchecked Sendable {
         try db.execute("INSERT INTO gaps(id,session_id,payload) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", [gap.id,gap.sessionID.uuidString,payload])
         try event(sessionID: gap.sessionID, kind: "gap.upsert", entityID: gap.id, payload: payload)
     }
-    public func appendAudio(sessionID: UUID, captureRunID: UUID, sampleStart: Int64, sessionStartMS: Int64, samples: [Int16], sampleRate: Int = 16_000, channels: Int = 1, recordedAt: Date? = nil, fault: ((FaultPoint) throws -> Void)? = nil) throws -> AudioChunk {
+    public func appendAudio(sessionID: UUID, captureRunID: UUID, sampleStart: Int64, sessionStartMS: Int64,
+                            samples: [Int16], sampleRate: Int = 16_000, channels: Int = 1, recordedAt: Date? = nil,
+                            format: RecordingFileFormat = .wav, fault: ((FaultPoint) throws -> Void)? = nil) throws -> AudioChunk {
         try locked {
             let recordingSession = try session(sessionID)
             guard !recordingSession.isTrashed, recordingSession.captureState == .recording else { throw RecorderError.invalid("Session is not recording") }
             guard sampleStart >= 0, sessionStartMS >= 0, validRecordingDate(recordedAt?.timeIntervalSince1970) else { throw RecorderError.invalid("Negative sample/time position or invalid recording date") }
             let data = try WaveFile.encode(samples: samples, sampleRate: sampleRate, channels: channels)
             let id = UUID()
-            let chunk = AudioChunk(id: id, sessionID: sessionID, captureRunID: captureRunID, trackID: "microphone", sampleStart: sampleStart, sampleCount: Int64(samples.count / channels), sampleRate: sampleRate, channels: channels, sessionStartMS: sessionStartMS, relativePath: "sessions/\(sessionID.uuidString)/audio/\(id.uuidString).wav", sha256: WaveFile.sha256(data), byteCount: data.count, durableAt: Date(), integrity: "verified",
+            let wav = AudioChunk(id: id, sessionID: sessionID, captureRunID: captureRunID, trackID: "microphone", sampleStart: sampleStart, sampleCount: Int64(samples.count / channels), sampleRate: sampleRate, channels: channels, sessionStartMS: sessionStartMS, relativePath: AudioStorageFormat.wav.path(sessionID: sessionID, chunkID: id), sha256: WaveFile.sha256(data), byteCount: data.count, durableAt: Date(), integrity: "verified",
                 source: AudioSourceReference(sessionID: sessionID, captureRunID: captureRunID, chunkID: id,
                     sessionStartMS: sessionStartMS, sampleStart: sampleStart, sampleRate: sampleRate, recordedAt: recordedAt))
             // The store lock covers validation through commit. Reuse this one read
             // instead of decoding the entire recording four times per new chunk.
             let existingChunks = try allChunks(sessionID)
-            try validatePlacement(chunk, existingChunks: existingChunks)
+            try validatePlacement(wav, existingChunks: existingChunks)
             let previousEnd = existingChunks.map { $0.sessionStartMS + $0.durationMS }.max() ?? 0
             guard sessionStartMS >= previousEnd else { throw RecorderError.invalid("Capture time cannot move backwards") }
             let runChunks = existingChunks.filter { $0.captureRunID == captureRunID }.sorted { $0.sampleStart < $1.sampleStart }
@@ -166,14 +211,29 @@ public final class RecorderStore: @unchecked Sendable {
                     throw RecorderError.invalid("Non-contiguous capture run; record an interruption and start a new run")
                 }
             } else if sampleStart != 0 { throw RecorderError.invalid("A capture run starts at sample zero") }
-            let final = root.appendingPathComponent(chunk.relativePath)
-            let intent = final.deletingPathExtension().appendingPathExtension("chunk.json")
-            let partial = final.appendingPathExtension("partial")
-            try DurableFile.atomic(try JSONCodec.encode(chunk), to: intent)
+            let wavURL = root.appendingPathComponent(wav.relativePath)
+            let intent = wavURL.deletingPathExtension().appendingPathExtension("chunk.json")
+            let wavPartial = wavURL.appendingPathExtension("partial")
+            try DurableFile.atomic(try JSONCodec.encode(wav), to: intent)
             try fault?(.afterIntent)
-            try DurableFile.write(data, to: partial)
+            try DurableFile.write(data, to: wavPartial)
             try fault?(.afterPartialWrite)
-            try FileManager.default.moveItem(at: partial, to: final)
+            var chunk = wav
+            var staged = wavPartial
+            if format == .opus {
+                // Keep this WAV recoverable while preparing and verifying the compressed file.
+                try DurableFile.syncDirectory(wavURL.deletingLastPathComponent())
+                let opusStaging = wavURL.deletingPathExtension().appendingPathExtension("pending.caf")
+                let pcm = WaveFile.PCM(samples: samples, sampleRate: sampleRate, channels: channels, truncated: false)
+                if let opus = try prepareLiveOpus(pcm, basedOn: wav, at: opusStaging) {
+                    try DurableFile.atomic(try JSONCodec.encode(PreparedOpusCapture(opus: opus, wav: wav)), to: intent)
+                    chunk = opus
+                    staged = opusStaging
+                }
+            }
+            let final = root.appendingPathComponent(chunk.relativePath)
+            try fault?(.beforeRename)
+            try FileManager.default.moveItem(at: staged, to: final)
             try DurableFile.syncDirectory(final.deletingLastPathComponent())
             try fault?(.afterRename)
             try db.transaction {
@@ -182,8 +242,33 @@ public final class RecorderStore: @unchecked Sendable {
                 try fault?(.beforeDatabaseCommit)
             }
             try fault?(.afterDatabaseCommit)
+            if chunk.storageFormat == .caf { try? FileManager.default.removeItem(at: wavPartial) }
             return chunk
         }
+    }
+
+    private func prepareLiveOpus(_ pcm: WaveFile.PCM, basedOn wav: AudioChunk, at url: URL) throws -> AudioChunk? {
+        do {
+            try OpusCAF.encode(pcm, to: url)
+        } catch RecorderError.invalid {
+            try removeStagedAudioIfPresent(url)
+            return nil
+        }
+        try syncOpusFile(url)
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        let opus = wav.replacingFile(with: .caf, data: data)
+        do {
+            try OpusCAF.validate(url, chunk: opus)
+        } catch {
+            try removeStagedAudioIfPresent(url)
+            return nil
+        }
+        return opus
+    }
+
+    private func removeStagedAudioIfPresent(_ url: URL) throws {
+        do { try FileManager.default.removeItem(at: url) }
+        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {}
     }
     private func recordUncoveredGap(sessionID: UUID, from start: Int64, to end: Int64) throws {
         guard end > start else { return }
@@ -205,7 +290,7 @@ public final class RecorderStore: @unchecked Sendable {
     private func validateChunkMetadata(_ chunk: AudioChunk) throws {
         guard chunk.sampleCount > 0, chunk.sampleStart >= 0, chunk.sessionStartMS >= 0,
               (8_000...192_000).contains(chunk.sampleRate), (1...8).contains(chunk.channels), chunk.trackID == "microphone",
-              chunk.relativePath == "sessions/\(chunk.sessionID.uuidString)/audio/\(chunk.id.uuidString).wav",
+              chunk.hasCanonicalAudioPath, chunk.byteCount >= 44,
               chunk.sampleCount <= Int64(Int32.max), chunk.sampleStart <= Int64.max - chunk.sampleCount,
               chunk.sessionStartMS <= Int64.max - chunk.durationMS else { throw RecorderError.invalid("Chunk metadata/path") }
         if let source = chunk.source {
@@ -372,7 +457,7 @@ public final class RecorderStore: @unchecked Sendable {
             guard (1...1_000).contains(limit) else { throw RecorderError.invalid("Page limit must be 1...1000") }
             if let cursor {
                 guard cursor.sessionID == id, cursor.generation == session.generation, cursor.sequence >= 0 else { throw RecorderError.invalid("Cursor scope/generation; load a full snapshot") }
-                let maximum = Int64(try db.rows("SELECT COALESCE(MAX(seq),0) FROM events WHERE session_id=?", [id.uuidString])[0][0])!
+                let maximum = try lastEventSequence(id)
                 guard cursor.sequence <= maximum else { throw RecorderError.invalid("Cursor ahead of this store") }
             }
             let rows = try db.rows("SELECT payload FROM events WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?",[id.uuidString,String(cursor?.sequence ?? 0),String(limit + 1)])
@@ -426,117 +511,280 @@ public final class RecorderStore: @unchecked Sendable {
 }
 
 extension RecorderStore {
-    /// Run once after opening the store. Does not resume capture or delete evidence.
+    /// Full reconciliation for callers that need the entire store checked before returning.
     public func recover() throws -> RecoveryReport {
+        try locked { try recoverSessions(try listSessions()) }
+    }
+
+    /// Resolve abandoned capture state before another recording can use the store.
+    public func recoverInterruptedSessions() throws -> RecoveryReport {
         try locked {
+            let unfinished = try listSessions().filter { $0.captureState == .recording || $0.captureState == .paused }
+            return try recoverSessions(unfinished)
+        }
+    }
+
+    /// Recover any uncommitted audio before a closed session is resumed or used as a merge source.
+    public func recoverPendingAudio(in id: UUID) throws -> RecoveryReport {
+        let files = recoveryFiles(id)
+        let intents = audioIntents(in: files)
+        return try locked {
             var report = RecoveryReport()
-            for originalSession in try listSessions() {
-                let id = originalSession.id
-                let directory = audioDirectory(id)
-                let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-                for intentURL in files.filter({ $0.lastPathComponent.hasSuffix(".chunk.json") }).sorted(by: { $0.path < $1.path }) {
-                    do {
-                        let intent = try JSONCodec.decode(AudioChunk.self, from: Data(contentsOf: intentURL))
-                        guard intent.sessionID == id, intentURL.lastPathComponent == "\(intent.id.uuidString).chunk.json" else { throw RecorderError.invalid("Mismatched audio intent") }
-                        if !(try db.rows("SELECT id FROM chunks WHERE id=?", [intent.id.uuidString])).isEmpty { continue }
-                        try validatePlacement(intent)
-                        let finalURL = root.appendingPathComponent(intent.relativePath)
-                        let partialURL = finalURL.appendingPathExtension("partial")
-                        let recoveredURL = finalURL.deletingPathExtension().appendingPathExtension("recovered.json")
-                        if FileManager.default.fileExists(atPath: recoveredURL.path) && FileManager.default.fileExists(atPath: finalURL.path) {
-                            var recovered = try JSONCodec.decode(AudioChunk.self, from: Data(contentsOf: recoveredURL))
-                            guard recovered.id == intent.id, recovered.sessionID == id,
-                                  recovered.source == nil || recovered.source == intent.source else { throw RecorderError.invalid("Mismatched recovery descriptor") }
-                            recovered.source = intent.source
-                            try validatePlacement(recovered)
-                            let data = try Data(contentsOf: finalURL)
-                            try validateBytes(data, chunk: recovered)
-                            try db.transaction {
-                                try insertChunk(recovered)
-                                if recovered.sampleCount < intent.sampleCount {
-                                    try setGap(Gap(id: "truncated:\(intent.id)", sessionID: id, startMS: intent.sessionStartMS + recovered.durationMS, endMS: intent.sessionStartMS + intent.durationMS, kind: "audio_missing", reason: "partial_file_truncated", certainty: "known"))
-                                }
-                            }
-                            report.importedChunks += 1
-                        } else if FileManager.default.fileExists(atPath: finalURL.path) {
-                            let data = try Data(contentsOf: finalURL)
-                            try validateBytes(data, chunk: intent)
-                            try db.transaction { try insertChunk(intent) }
-                            report.importedChunks += 1
-                        } else if FileManager.default.fileExists(atPath: partialURL.path) {
-                            let partial = try Data(contentsOf: partialURL)
-                            let pcm = try WaveFile.decode(partial, allowTruncated: true)
-                            guard pcm.sampleRate == intent.sampleRate, pcm.channels == intent.channels else { throw RecorderError.invalid("Partial format mismatch") }
-                            // A complete partial file is promoted only after its original hash is verified.
-                            if !pcm.truncated { try validateBytes(partial, chunk: intent) }
-                            let data = try WaveFile.encode(samples: pcm.samples, sampleRate: pcm.sampleRate, channels: pcm.channels)
-                            let recovered = AudioChunk(id: intent.id, sessionID: id, captureRunID: intent.captureRunID, trackID: intent.trackID, sampleStart: intent.sampleStart, sampleCount: Int64(pcm.samples.count / pcm.channels), sampleRate: pcm.sampleRate, channels: pcm.channels, sessionStartMS: intent.sessionStartMS, relativePath: intent.relativePath, sha256: WaveFile.sha256(data), byteCount: data.count, durableAt: Date(), integrity: "verified", source: intent.source)
-                            // Persist recovery metadata first; keep the original partial and intent untouched.
-                            try DurableFile.atomic(try JSONCodec.encode(recovered), to: recoveredURL)
-                            try DurableFile.atomic(data, to: finalURL)
-                            try db.transaction {
-                                try insertChunk(recovered)
-                                if pcm.truncated {
-                                    try setGap(Gap(id: "truncated:\(intent.id)", sessionID: id, startMS: intent.sessionStartMS + recovered.durationMS, endMS: intent.sessionStartMS + intent.durationMS, kind: "audio_missing", reason: "partial_file_truncated", certainty: "known"))
-                                }
-                            }
-                            report.salvagedChunks += 1
-                        } else {
-                            try db.transaction { try setGap(Gap(id: "unwritten:\(intent.id)", sessionID: id, startMS: intent.sessionStartMS, endMS: intent.sessionStartMS + intent.durationMS, kind: "audio_missing", reason: "intent_without_audio", certainty: "known")) }
-                        }
-                    } catch {
-                        report.issues.append("\(id.uuidString)/\(intentURL.lastPathComponent): \(error)")
-                        let issueID = WaveFile.sha256(Data(intentURL.lastPathComponent.utf8))
-                        try db.transaction { try setGap(Gap(id: "unreadable:\(id):\(issueID)", sessionID: id, startMS: 0, endMS: nil, kind: "recovery_review", reason: "audio_intent_or_file_unreadable", certainty: "unknown")) }
-                    }
-                }
-                // Reconcile every registered file, including those from completed sessions.
-                for var chunk in try allChunks(id) {
-                    do { try validateBytes(Data(contentsOf: root.appendingPathComponent(chunk.relativePath)), chunk: chunk) }
-                    catch {
-                        if chunk.integrity != "damaged" {
-                            chunk.integrity = "damaged"
-                            try db.transaction {
-                                let payload = try JSONCodec.string(chunk)
-                                try db.execute("UPDATE chunks SET payload=? WHERE id=?", [payload,chunk.id.uuidString])
-                                try event(sessionID: id, kind: "audio.damaged", entityID: chunk.id.uuidString, payload: payload)
-                                try setGap(Gap(id: "damaged:\(chunk.id)", sessionID: id, startMS: chunk.sessionStartMS, endMS: chunk.sessionStartMS + chunk.durationMS, kind: "audio_damaged", reason: "missing_file_or_hash_mismatch", certainty: "known"))
-                            }
-                            report.damagedChunks += 1
-                        }
-                    }
-                }
-                let knownNames = Set(files.filter { $0.lastPathComponent.hasSuffix(".chunk.json") }.map { String($0.lastPathComponent.dropLast(".chunk.json".count)) })
-                for file in files where file.pathExtension == "wav" && !knownNames.contains(file.deletingPathExtension().lastPathComponent) {
-                    report.issues.append("Unidentified audio preserved: \(id)/\(file.lastPathComponent)")
-                    try db.transaction { try setGap(Gap(id: "orphan:\(id):\(file.lastPathComponent)", sessionID: id, startMS: 0, endMS: nil, kind: "recovery_review", reason: "unidentified_audio_preserved", certainty: "unknown")) }
-                }
-                try db.transaction {
-                    var previousEnd: Int64 = 0
-                    for chunk in try allChunks(id) {
-                        try recordUncoveredGap(sessionID: id, from: previousEnd, to: chunk.sessionStartMS)
-                        previousEnd = max(previousEnd, chunk.sessionStartMS + chunk.durationMS)
-                    }
-                }
-                if originalSession.captureState == .recording || originalSession.captureState == .paused {
-                    var session = try session(id)
-                    try db.transaction {
-                        let start = try lastAudioEnd(id)
-                        try setGap(Gap(id: "interrupted:\(id):\(session.generation)", sessionID: id, startMS: start, endMS: nil, kind: "interruption", reason: "unclean_shutdown_tail_and_restart_interval_unknown", certainty: "estimated"))
-                        session.captureState = .interrupted
-                        try saveSession(session)
-                    }
-                    report.interruptedSessions += 1
-                }
+            guard try isClosedRecord(id) else { return report }
+            let sequence = try lastEventSequence(id)
+            let registered = Set(try db.rows("SELECT id FROM chunks WHERE session_id=?", [id.uuidString]).map { $0[0] })
+            let wavSpools = Set(files.filter { $0.lastPathComponent.hasSuffix(".wav.partial") }.map {
+                $0.deletingPathExtension().deletingPathExtension().lastPathComponent
+            })
+            let pending = intents.filter {
+                let chunkID = audioIntentID($0)
+                return !registered.contains(chunkID) || wavSpools.contains(chunkID)
+            }
+            try recoverIntents(pending, sessionID: id, report: &report)
+            try recordOrphanAudio(in: files, sessionID: id, report: &report)
+            try reconcileAudioGaps(id)
+            if !report.hasFindings, try lastEventSequence(id) > sequence {
+                report.issues.append("Recorded missing audio intervals: \(id)")
             }
             return report
         }
     }
-    private func validateBytes(_ data: Data, chunk: AudioChunk) throws {
-        guard data.count == chunk.byteCount, WaveFile.sha256(data) == chunk.sha256 else { throw RecorderError.invalid("Audio hash/size mismatch") }
-        let pcm = try WaveFile.decode(data)
-        guard pcm.sampleRate == chunk.sampleRate, pcm.channels == chunk.channels, pcm.samples.count / pcm.channels == chunk.sampleCount else { throw RecorderError.invalid("Audio samples mismatch") }
+
+    /// Yield between groups of files. Keep WAV reads and hashing outside the writer lock.
+    @concurrent public func reviewClosedSession(
+        _ id: UUID, beforeBatch: @Sendable () async throws -> Void
+    ) async throws -> RecoveryReport {
+        try await beforeBatch()
+        try Task.checkCancellation()
+        var report = try recoverPendingAudio(in: id)
+        let chunks = try locked {
+            guard try isClosedRecord(id) else { return [AudioChunk]() }
+            return try allChunks(id).filter { $0.integrity == "verified" }
+        }
+        let batchSize = 16
+        for batchStart in stride(from: 0, to: chunks.count, by: batchSize) {
+            try await beforeBatch()
+            try Task.checkCancellation()
+            guard try locked({ try isClosedRecord(id) }) else { break }
+            let batch = chunks[batchStart..<min(batchStart + batchSize, chunks.count)]
+            let damaged = try batch.filter { chunk in
+                try validateChunkMetadata(chunk)
+                return !audioFileIsValid(chunk)
+            }
+            guard !damaged.isEmpty else { continue }
+            report.damagedChunks += try locked {
+                guard try isClosedRecord(id) else { return 0 }
+                var count = 0
+                for chunk in damaged {
+                    let row = try db.rows("SELECT payload FROM chunks WHERE id=?", [chunk.id.uuidString]).first
+                    guard let row, try decode(AudioChunk.self, row[0]) == chunk else { continue }
+                    if try markAudioDamaged(chunk, sessionID: id) { count += 1 }
+                }
+                return count
+            }
+        }
+        return report
     }
+
+    private func isClosedRecord(_ id: UUID) throws -> Bool {
+        let value = try session(id)
+        return !value.isTrashed && (value.captureState == .ended || value.captureState == .interrupted)
+    }
+
+    private func recoverSessions(_ sessions: [Session]) throws -> RecoveryReport {
+        var report = RecoveryReport()
+        for original in sessions {
+            let id = original.id
+            let files = recoveryFiles(id)
+            try recoverIntents(audioIntents(in: files), sessionID: id, report: &report)
+            for chunk in try allChunks(id) {
+                try validateChunkMetadata(chunk)
+                if !audioFileIsValid(chunk), try markAudioDamaged(chunk, sessionID: id) {
+                    report.damagedChunks += 1
+                }
+            }
+            try recordOrphanAudio(in: files, sessionID: id, report: &report)
+            try reconcileAudioGaps(id)
+            if original.captureState == .recording || original.captureState == .paused {
+                var session = try session(id)
+                try db.transaction {
+                    let start = try lastAudioEnd(id)
+                    try setGap(Gap(id: "interrupted:\(id):\(session.generation)", sessionID: id, startMS: start, endMS: nil, kind: "interruption", reason: "unclean_shutdown_tail_and_restart_interval_unknown", certainty: "estimated"))
+                    session.captureState = .interrupted
+                    try saveSession(session)
+                }
+                report.interruptedSessions += 1
+            }
+        }
+        return report
+    }
+
+    private func recoveryFiles(_ id: UUID) -> [URL] {
+        (try? FileManager.default.contentsOfDirectory(at: audioDirectory(id), includingPropertiesForKeys: nil)) ?? []
+    }
+
+    private func audioIntents(in files: [URL]) -> [URL] {
+        files.filter { $0.lastPathComponent.hasSuffix(".chunk.json") }
+    }
+
+    private func audioIntentID(_ file: URL) -> String {
+        String(file.lastPathComponent.dropLast(".chunk.json".count))
+    }
+
+    private func recoverIntents(_ intents: [URL], sessionID id: UUID, report: inout RecoveryReport) throws {
+        for intentURL in intents.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            do {
+                let data = try Data(contentsOf: intentURL)
+                let prepared = try? JSONCodec.decode(PreparedOpusCapture.self, from: data)
+                let intent = try prepared?.opus ?? JSONCodec.decode(AudioChunk.self, from: data)
+                guard intent.sessionID == id, intentURL.lastPathComponent == "\(intent.id.uuidString).chunk.json" else { throw RecorderError.invalid("Mismatched audio intent") }
+                try validateChunkMetadata(intent)
+                let finalURL = root.appendingPathComponent(intent.relativePath)
+                let partialURL = finalURL.appendingPathExtension("partial")
+                let opusStaging = finalURL.deletingPathExtension().appendingPathExtension("pending.caf")
+                let wavSpool = finalURL.deletingPathExtension().appendingPathExtension("wav.partial")
+                let manager = FileManager.default
+                if let row = try db.rows("SELECT payload FROM chunks WHERE id=?", [intent.id.uuidString]).first {
+                    if intent.storageFormat == .caf, manager.fileExists(atPath: wavSpool.path),
+                       try decode(AudioChunk.self, row[0]) == intent, audioFileIsValid(intent) {
+                        try? removeStagedAudioIfPresent(wavSpool)
+                    }
+                    continue
+                }
+                try validatePlacement(intent)
+                if let prepared {
+                    try recoverPreparedOpus(prepared, intentURL: intentURL, wavSpool: wavSpool, opusStaging: opusStaging, finalURL: finalURL, report: &report)
+                    continue
+                }
+                let recoveredURL = finalURL.deletingPathExtension().appendingPathExtension("recovered.json")
+                if intent.storageFormat == .wav, FileManager.default.fileExists(atPath: recoveredURL.path), FileManager.default.fileExists(atPath: finalURL.path) {
+                    var recovered = try JSONCodec.decode(AudioChunk.self, from: Data(contentsOf: recoveredURL))
+                    guard recovered.id == intent.id, recovered.sessionID == id,
+                          recovered.source == nil || recovered.source == intent.source else { throw RecorderError.invalid("Mismatched recovery descriptor") }
+                    recovered.source = intent.source
+                    try validatePlacement(recovered)
+                    try recovered.validateAudio(at: finalURL)
+                    try db.transaction {
+                        try insertChunk(recovered)
+                        if recovered.sampleCount < intent.sampleCount {
+                            try setGap(Gap(id: "truncated:\(intent.id)", sessionID: id, startMS: intent.sessionStartMS + recovered.durationMS, endMS: intent.sessionStartMS + intent.durationMS, kind: "audio_missing", reason: "partial_file_truncated", certainty: "known"))
+                        }
+                    }
+                    report.importedChunks += 1
+                } else if FileManager.default.fileExists(atPath: finalURL.path) {
+                    try intent.validateAudio(at: finalURL)
+                    try db.transaction { try insertChunk(intent) }
+                    report.importedChunks += 1
+                } else if intent.storageFormat == .wav, FileManager.default.fileExists(atPath: partialURL.path) {
+                    let partial = try Data(contentsOf: partialURL)
+                    let pcm = try WaveFile.decode(partial, allowTruncated: true)
+                    guard pcm.sampleRate == intent.sampleRate, pcm.channels == intent.channels else { throw RecorderError.invalid("Partial format mismatch") }
+                    // A complete partial file is promoted only after its original hash is verified.
+                    if !pcm.truncated { _ = try intent.verifiedWave(at: partialURL) }
+                    let data = try WaveFile.encode(samples: pcm.samples, sampleRate: pcm.sampleRate, channels: pcm.channels)
+                    let recovered = AudioChunk(id: intent.id, sessionID: id, captureRunID: intent.captureRunID, trackID: intent.trackID, sampleStart: intent.sampleStart, sampleCount: Int64(pcm.samples.count / pcm.channels), sampleRate: pcm.sampleRate, channels: pcm.channels, sessionStartMS: intent.sessionStartMS, relativePath: intent.relativePath, sha256: WaveFile.sha256(data), byteCount: data.count, durableAt: Date(), integrity: "verified", source: intent.source)
+                    // Persist recovery metadata first; keep the original partial and intent untouched.
+                    try DurableFile.atomic(try JSONCodec.encode(recovered), to: recoveredURL)
+                    try DurableFile.atomic(data, to: finalURL)
+                    try db.transaction {
+                        try insertChunk(recovered)
+                        if pcm.truncated {
+                            try setGap(Gap(id: "truncated:\(intent.id)", sessionID: id, startMS: intent.sessionStartMS + recovered.durationMS, endMS: intent.sessionStartMS + intent.durationMS, kind: "audio_missing", reason: "partial_file_truncated", certainty: "known"))
+                        }
+                    }
+                    try? removeStagedAudioIfPresent(opusStaging)
+                    report.salvagedChunks += 1
+                } else {
+                    try db.transaction { try setGap(Gap(id: "unwritten:\(intent.id)", sessionID: id, startMS: intent.sessionStartMS, endMS: intent.sessionStartMS + intent.durationMS, kind: "audio_missing", reason: "intent_without_audio", certainty: "known")) }
+                }
+            } catch {
+                report.issues.append("\(id.uuidString)/\(intentURL.lastPathComponent): \(error)")
+                let issueID = WaveFile.sha256(Data(intentURL.lastPathComponent.utf8))
+                try db.transaction { try setGap(Gap(id: "unreadable:\(id):\(issueID)", sessionID: id, startMS: 0, endMS: nil, kind: "recovery_review", reason: "audio_intent_or_file_unreadable", certainty: "unknown")) }
+            }
+        }
+    }
+
+    private func recoverPreparedOpus(_ prepared: PreparedOpusCapture, intentURL: URL, wavSpool: URL,
+                                     opusStaging: URL, finalURL: URL, report: inout RecoveryReport) throws {
+        let opus = prepared.opus
+        let wav = prepared.wav
+        try validateChunkMetadata(wav)
+        guard opus.storageFormat == .caf, wav.storageFormat == .wav,
+              wav.id == opus.id, wav.sessionID == opus.sessionID, wav.captureRunID == opus.captureRunID,
+              wav.sampleStart == opus.sampleStart, wav.sampleCount == opus.sampleCount,
+              wav.sampleRate == opus.sampleRate, wav.channels == opus.channels,
+              wav.sessionStartMS == opus.sessionStartMS, wav.source == opus.source else {
+            throw RecorderError.invalid("Mismatched Opus recovery descriptors")
+        }
+        let manager = FileManager.default
+        let encoded = manager.fileExists(atPath: finalURL.path) ? finalURL : opusStaging
+        if (try? opus.validateAudio(at: encoded)) != nil {
+            if encoded != finalURL {
+                try manager.moveItem(at: encoded, to: finalURL)
+                try DurableFile.syncDirectory(finalURL.deletingLastPathComponent())
+            }
+            try db.transaction { try insertChunk(opus) }
+            try? removeStagedAudioIfPresent(wavSpool)
+            report.importedChunks += 1
+        } else if (try? wav.verifiedWave(at: wavSpool)) != nil {
+            let wavURL = root.appendingPathComponent(wav.relativePath)
+            try removeStagedAudioIfPresent(encoded)
+            try DurableFile.atomic(try JSONCodec.encode(wav), to: intentURL)
+            try manager.moveItem(at: wavSpool, to: wavURL)
+            try DurableFile.syncDirectory(wavURL.deletingLastPathComponent())
+            try db.transaction { try insertChunk(wav) }
+            report.salvagedChunks += 1
+        } else {
+            try db.transaction {
+                try setGap(Gap(id: "unreadable-opus:\(opus.id)", sessionID: opus.sessionID, startMS: opus.sessionStartMS,
+                               endMS: opus.sessionStartMS + opus.durationMS, kind: "audio_missing",
+                               reason: "incomplete_opus_and_wav_backup", certainty: "known"))
+            }
+            report.issues.append("Opus and WAV backup could not be verified: \(opus.id)")
+        }
+    }
+
+    private func audioFileIsValid(_ chunk: AudioChunk) -> Bool {
+        do {
+            try chunk.validateAudio(at: sourceAudioURL(chunk))
+            return true
+        } catch { return false }
+    }
+
+    private func markAudioDamaged(_ original: AudioChunk, sessionID id: UUID) throws -> Bool {
+        guard original.integrity != "damaged" else { return false }
+        var chunk = original
+        chunk.integrity = "damaged"
+        try db.transaction {
+            let payload = try JSONCodec.string(chunk)
+            try db.execute("UPDATE chunks SET payload=? WHERE id=?", [payload, chunk.id.uuidString])
+            try event(sessionID: id, kind: "audio.damaged", entityID: chunk.id.uuidString, payload: payload)
+            try setGap(Gap(id: "damaged:\(chunk.id)", sessionID: id, startMS: chunk.sessionStartMS, endMS: chunk.sessionStartMS + chunk.durationMS, kind: "audio_damaged", reason: "missing_file_or_hash_mismatch", certainty: "known"))
+        }
+        return true
+    }
+
+    private func recordOrphanAudio(in files: [URL], sessionID id: UUID, report: inout RecoveryReport) throws {
+        let knownNames = Set(audioIntents(in: files).map(audioIntentID))
+        for file in files where file.pathExtension == "wav" && !knownNames.contains(file.deletingPathExtension().lastPathComponent) {
+            report.issues.append("Unidentified audio preserved: \(id)/\(file.lastPathComponent)")
+            try db.transaction { try setGap(Gap(id: "orphan:\(id):\(file.lastPathComponent)", sessionID: id, startMS: 0, endMS: nil, kind: "recovery_review", reason: "unidentified_audio_preserved", certainty: "unknown")) }
+        }
+    }
+
+    private func reconcileAudioGaps(_ id: UUID) throws {
+        try db.transaction {
+            var previousEnd: Int64 = 0
+            for chunk in try allChunks(id) {
+                try validateChunkMetadata(chunk)
+                try recordUncoveredGap(sessionID: id, from: previousEnd, to: chunk.sessionStartMS)
+                previousEnd = max(previousEnd, chunk.sessionStartMS + chunk.durationMS)
+            }
+        }
+    }
+
+
 }
 
 extension RecorderStore {
@@ -682,18 +930,20 @@ extension RecorderStore {
     }
 
     /// Creates an independent ended record. Input order is the explicit playback order.
-    /// All source records and their files remain unchanged.
+    /// Pending audio is recovered before copying. The merge preserves its sources.
     public func mergeSessions(_ ids: [UUID], title: String) throws -> Session {
         try locked {
             guard ids.count >= 2, Set(ids).count == ids.count else { throw RecorderError.invalid("합칠 기록을 두 개 이상, 중복 없이 선택해 주세요.") }
             guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw RecorderError.invalid("합친 기록의 제목을 입력해 주세요.") }
-            // snapshot owns its transaction; take all snapshots before opening the merge transaction.
-            let sources = try ids.map { try snapshot($0) }
-            for source in sources { try requireClosedRecord(source.session) }
-            let first = sources[0].session
-            guard sources.allSatisfy({ $0.session.companyID == first.companyID && $0.session.projectID == first.projectID }) else {
+            let sessions = try ids.map { try session($0) }
+            for source in sessions { try requireClosedRecord(source) }
+            let first = sessions[0]
+            guard sessions.allSatisfy({ $0.companyID == first.companyID && $0.projectID == first.projectID }) else {
                 throw RecorderError.invalid("같은 업체와 프로젝트의 기록만 합칠 수 있습니다.")
             }
+            // A merge can be requested before the app's idle recovery has reviewed these sources.
+            for id in ids { _ = try recoverPendingAudio(in: id) }
+            let sources = try ids.map { try snapshot($0) }
             var merged = Session(title: title, companyID: first.companyID, projectID: first.projectID, kind: first.kind, round: first.round)
             merged.captureState = .ended; merged.endedAt = Date(); merged.sourceSessionIDs = ids
             if sources.contains(where: { $0.session.transcriptionState == "failed" }) { merged.transcriptionState = "failed" }
@@ -718,7 +968,7 @@ extension RecorderStore {
                     guard chunk.sessionID == source.session.id else { throw RecorderError.invalid("원본 오디오의 기록 식별자가 올바르지 않습니다.") }
                     guard chunk.integrity == "verified" else { throw RecorderError.invalid("손상된 오디오가 있는 기록은 합칠 수 없습니다.") }
                     let url = try sourceAudioURL(chunk)
-                    try validateBytes(Data(contentsOf: url), chunk: chunk)
+                    try chunk.validateAudio(at: url)
                     guard chunk.sessionStartMS >= previousAudioEnd else { throw RecorderError.invalid("원본 오디오의 시간이 서로 겹칩니다.") }
                     if let previous = runLast[chunk.captureRunID] {
                         guard previous.sampleRate == chunk.sampleRate, previous.channels == chunk.channels,
@@ -746,10 +996,11 @@ extension RecorderStore {
                 // Include historical replacement IDs in the provenance map, without copying retired text into the visible transcript.
                 for id in source.segments.flatMap(\.replaces) { if segmentIDs[id] == nil { segmentIDs[id] = UUID() } }
                 for old in source.audio {
+                    guard let format = old.storageFormat else { throw RecorderError.invalid("Audio path") }
                     let id = UUID(); chunkIDs[old.id.uuidString] = id.uuidString
                     chunks.append(AudioChunk(id: id, sessionID: merged.id, captureRunID: runIDs[old.captureRunID]!, trackID: old.trackID,
                                              sampleStart: old.sampleStart, sampleCount: old.sampleCount, sampleRate: old.sampleRate, channels: old.channels,
-                                             sessionStartMS: try addingTime(old.sessionStartMS, offset), relativePath: "sessions/\(merged.id.uuidString)/audio/\(id.uuidString).wav",
+                                             sessionStartMS: try addingTime(old.sessionStartMS, offset), relativePath: format.path(sessionID: merged.id, chunkID: id),
                                              sha256: old.sha256, byteCount: old.byteCount, durableAt: Date(), integrity: "verified",
                                              source: try resolveAudioSource(old, in: source, context: sourceContext)))
                 }
@@ -798,8 +1049,7 @@ extension RecorderStore {
             let newToOld = Dictionary(uniqueKeysWithValues: provenance.flatMap { source in source.chunkIDs.map { ($0.value, $0.key) } })
             for chunk in chunks {
                 let old = oldChunks[newToOld[chunk.id.uuidString]!]!
-                let data = try Data(contentsOf: sourceFiles[old.id]!)
-                try validateBytes(data, chunk: old)
+                let data = try old.verifiedAudioData(at: sourceFiles[old.id]!)
                 let url = root.appendingPathComponent(chunk.relativePath)
                 try DurableFile.write(data, to: url)
                 try DurableFile.atomic(try JSONCodec.encode(chunk), to: url.deletingPathExtension().appendingPathExtension("chunk.json"))
@@ -839,5 +1089,171 @@ extension RecorderStore {
         try db.execute("INSERT INTO revisions(session_id,segment_id,revision,payload) VALUES(?,?,?,?)", key + [String(segment.revision), payload])
         try db.execute("INSERT INTO segments(session_id,id,revision,payload) VALUES(?,?,?,?) ON CONFLICT(session_id,id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload", key + [String(segment.revision), payload])
         try event(sessionID: segment.sessionID, kind: "transcript.upsert", entityID: segment.id.uuidString, revision: segment.revision, payload: payload)
+    }
+}
+
+public struct AudioCompressionResult: Sendable {
+    public let bytesBefore: Int64
+    public let bytesAfter: Int64
+    public let maintenancePending: Bool
+    public var didCompress: Bool { bytesAfter < bytesBefore }
+}
+
+extension RecorderStore {
+    public func compressAudio(sessionID: UUID) throws -> AudioCompressionResult {
+        try compressAudio(sessionID: sessionID, beforeCommit: nil)
+    }
+
+    func compressAudio(sessionID id: UUID, beforeCommit: (() throws -> Void)?) throws -> AudioCompressionResult {
+        try locked {
+            let record = try session(id)
+            guard record.captureState == .ended, !record.isTrashed else {
+                throw RecorderError.invalid("종료된 녹음만 압축할 수 있습니다.")
+            }
+            try finishAudioCompression(id)
+            _ = try recoverPendingAudio(in: id)
+            let chunks = try allChunks(id)
+            let total = chunks.reduce(Int64(0)) { $0 + Int64($1.byteCount) }
+            let candidates = chunks.filter(\.isAudioCompressionCandidate)
+            guard !candidates.isEmpty else {
+                return AudioCompressionResult(bytesBefore: total, bytesAfter: total, maintenancePending: false)
+            }
+            let directory = try checkedAudioDirectory(id)
+            let staging = directory.appendingPathComponent(".opus-conversion", isDirectory: true)
+            let manager = FileManager.default
+            try manager.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try DurableFile.syncDirectory(directory)
+
+            var replacements: [AudioChunk] = []
+            var savings: Int64 = 0
+            do {
+                for old in candidates {
+                    if let new = try stageOpus(old, in: staging, audioDirectory: directory) {
+                        replacements.append(new)
+                        savings += Int64(old.byteCount - new.byteCount)
+                    }
+                }
+                guard !replacements.isEmpty else {
+                    try manager.removeItem(at: staging)
+                    return AudioCompressionResult(bytesBefore: total, bytesAfter: total, maintenancePending: false)
+                }
+                try DurableFile.atomic(JSONCodec.encode(replacements), to: staging.appendingPathComponent("journal.json"))
+                for chunk in replacements {
+                    let destination = root.appendingPathComponent(chunk.relativePath)
+                    try manager.moveItem(at: staging.appendingPathComponent(destination.lastPathComponent), to: destination)
+                }
+                try DurableFile.syncDirectory(directory)
+                try db.transaction {
+                    for chunk in replacements {
+                        try db.execute("UPDATE chunks SET payload=? WHERE id=?", [try JSONCodec.string(chunk), chunk.id.uuidString])
+                    }
+                    try event(sessionID: id, kind: "audio.compressed", entityID: id.uuidString,
+                              payload: JSONCodec.string(["chunks": Int64(replacements.count), "bytesSaved": savings]))
+                    try beforeCommit?()
+                }
+            } catch {
+                try? finishAudioCompression(id)
+                throw error
+            }
+
+            do {
+                try finishAudioCompression(id)
+                return AudioCompressionResult(bytesBefore: total, bytesAfter: total - savings, maintenancePending: false)
+            } catch {
+                // The committed CAF files remain authoritative. Keep the journal for the next open.
+                return AudioCompressionResult(bytesBefore: total, bytesAfter: total - savings, maintenancePending: true)
+            }
+        }
+    }
+
+    /// Completes or rolls back interrupted conversions before the library is opened for playback.
+    public func recoverAudioCompressions() {
+        locked {
+            guard let sessions = try? listSessions(includeTrashed: true) else { return }
+            for record in sessions { try? finishAudioCompression(record.id) }
+        }
+    }
+
+    private func checkedAudioDirectory(_ id: UUID) throws -> URL {
+        let directory = audioDirectory(id)
+        let base = root.resolvingSymlinksInPath()
+        let expected = base.appendingPathComponent("sessions/\(id.uuidString)/audio", isDirectory: true)
+        guard directory.resolvingSymlinksInPath().path == expected.path,
+              try directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+            throw RecorderError.invalid("음원 저장 경로를 확인할 수 없습니다.")
+        }
+        return directory
+    }
+
+    private func stageOpus(_ old: AudioChunk, in staging: URL, audioDirectory: URL) throws -> AudioChunk? {
+        let manager = FileManager.default
+        let name = "\(old.id.uuidString).caf"
+        let output = staging.appendingPathComponent(name)
+        let destination = audioDirectory.appendingPathComponent(name)
+        guard !manager.fileExists(atPath: destination.path) else { throw RecorderError.conflict("Opus destination exists") }
+        let source = try sourceAudioURL(old)
+        let pcm = try old.verifiedWave(at: source)
+        try OpusCAF.encode(pcm, to: output)
+        let data = try Data(contentsOf: output, options: .mappedIfSafe)
+        guard data.count < old.byteCount else { return nil }
+        let replacement = old.replacingFile(with: .caf, data: data)
+        try OpusCAF.validate(output, chunk: replacement)
+        try syncOpusFile(output)
+        return replacement
+    }
+
+    private func syncOpusFile(_ url: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.synchronize()
+    }
+
+    private func finishAudioCompression(_ id: UUID) throws {
+        let manager = FileManager.default
+        let staging = audioDirectory(id).appendingPathComponent(".opus-conversion", isDirectory: true)
+        guard manager.fileExists(atPath: staging.path) else { return }
+        let directory = try checkedAudioDirectory(id)
+        guard staging.resolvingSymlinksInPath().path == directory.resolvingSymlinksInPath().appendingPathComponent(".opus-conversion").path,
+              try staging.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+            throw RecorderError.invalid("Opus staging directory")
+        }
+        let journal = staging.appendingPathComponent("journal.json")
+        if manager.fileExists(atPath: journal.path) {
+            let replacements = try JSONCodec.decode([AudioChunk].self, from: Data(contentsOf: journal))
+            let registered = try allChunks(id)
+            let current = Dictionary(registered.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            guard current.count == registered.count, !replacements.isEmpty,
+                  Set(replacements.map(\.id)).count == replacements.count,
+                  replacements.allSatisfy({ $0.sessionID == id && $0.storageFormat == .caf && current[$0.id] != nil }) else {
+                throw RecorderError.invalid("Opus conversion journal")
+            }
+            if replacements.allSatisfy({ current[$0.id]?.storageFormat == .wav }) {
+                // SQLite rolled back. The WAV files and their original descriptors are still in place.
+                for chunk in replacements {
+                    let url = root.appendingPathComponent(chunk.relativePath)
+                    if manager.fileExists(atPath: url.path) {
+                        try chunk.validateAudio(at: sourceAudioURL(chunk))
+                        try manager.removeItem(at: url)
+                    }
+                }
+            } else {
+                guard replacements.allSatisfy({ current[$0.id]?.relativePath == $0.relativePath && current[$0.id]?.sha256 == $0.sha256 }) else {
+                    throw RecorderError.conflict("Incomplete Opus database replacement")
+                }
+                for chunk in replacements { try chunk.validateAudio(at: sourceAudioURL(chunk)) }
+                // Publish the new manifest before removing any audio referenced by the previous one.
+                _ = try exportSnapshot(id, keepPrevious: false)
+                for chunk in replacements {
+                    let url = root.appendingPathComponent(chunk.relativePath)
+                    try DurableFile.atomic(JSONCodec.encode(chunk), to: url.deletingPathExtension().appendingPathExtension("chunk.json"))
+                    let wav = url.deletingPathExtension().appendingPathExtension("wav")
+                    if manager.fileExists(atPath: wav.path) { try manager.removeItem(at: wav) }
+                }
+            }
+        }
+        try DurableFile.syncDirectory(directory)
+        try manager.removeItem(at: staging)
+        try DurableFile.syncDirectory(directory)
     }
 }

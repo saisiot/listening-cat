@@ -1,6 +1,6 @@
 # Whisper 전사와 모델 선택
 
-1.00 · 빌드 40 · 2026-11-12. [문서 모음](README.md) · [엔진 선택](transcription-engines.md). 아래는 Whisper를 선택했을 때의 동작이다.
+2.00 · 빌드 41 · 2026-11-26. [문서 모음](README.md) · [엔진 선택](transcription-engines.md). 아래는 Whisper를 선택했을 때의 동작이다.
 
 ## 모델 준비
 

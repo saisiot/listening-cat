@@ -32,13 +32,15 @@ import RecorderCore
     init(player: AVQueuePlayer) { self.player = player }
     isolated deinit { tearDown() }
 
-    public func load(snapshot: Snapshot, root: URL) {
+    public func load(snapshot: Snapshot, root: URL, preservingPosition: Bool = false) {
+        let previousPosition = positionMS
         clear()
         let value = PlaybackTimeline(snapshot: snapshot)
         timeline = value
         self.root = root.standardizedFileURL.resolvingSymlinksInPath()
         sessionID = snapshot.session.id
         durationMS = value.durationMS
+        if preservingPosition { positionMS = min(previousPosition, durationMS) }
         isLoaded = true
         canPlay = !value.clips.isEmpty
         if value.excludedChunkCount > 0 { errorMessage = "손상되었거나 유효하지 않은 음원 조각 \(value.excludedChunkCount)개는 재생에서 제외했습니다." }
@@ -232,9 +234,7 @@ import RecorderCore
 
     private func validatedURL(for chunk: AudioChunk) throws -> URL {
         guard let root, let sessionID, root.isFileURL else { throw RecorderError.invalid("Local playback root") }
-        let parts = chunk.relativePath.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 4, parts[0] == "sessions", parts[1] == Substring(sessionID.uuidString),
-              parts[2] == "audio", parts[3] == Substring("\(chunk.id.uuidString).wav") else {
+        guard chunk.sessionID == sessionID, chunk.hasCanonicalAudioPath else {
             throw RecorderError.invalid("Audio path outside this recording")
         }
         let directory = root.appendingPathComponent("sessions/\(sessionID.uuidString)/audio").standardizedFileURL
@@ -249,13 +249,7 @@ import RecorderCore
               chunk.byteCount >= 44, chunk.byteCount <= 16 * 1_024 * 1_024 else {
             throw RecorderError.invalid("Audio file size or type")
         }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard WaveFile.sha256(data) == chunk.sha256 else { throw RecorderError.invalid("Audio hash mismatch") }
-        let pcm = try WaveFile.decode(data)
-        guard pcm.sampleRate == chunk.sampleRate, pcm.channels == chunk.channels,
-              Int64(pcm.samples.count / pcm.channels) == chunk.sampleCount else {
-            throw RecorderError.invalid("Audio format differs from the saved recording")
-        }
+        try chunk.validateAudio(at: url)
         return url
     }
 }

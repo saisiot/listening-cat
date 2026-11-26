@@ -237,6 +237,79 @@ final class RecorderCoreTests: XCTestCase {
         XCTAssertEqual(snapshot.gaps.filter { $0.kind == "audio_damaged" }.count,2)
         XCTAssertEqual(try store!.recover().damagedChunks,0)
     }
+    @MainActor func testStartupOnlyRecoversInterruptedCaptureAndDefersCompletedAudioChecks() async throws {
+        let completed: Session
+        let incomplete: Session
+        let damaged: AudioChunk
+        do {
+            let store = try RecorderStore(root: root)
+            completed = try store.createSession(title: "완료 기록")
+            _ = try append(store, completed)
+            damaged = try append(store, completed, startMS: 2_000)
+            try store.transition(completed.id, to: .ended, atMS: 4_000)
+
+            incomplete = try store.createSession(title: "저장 중 중단된 기록")
+            let run = UUID()
+            _ = try append(store, incomplete, run: run)
+            XCTAssertThrowsError(try append(store, incomplete, run: run, sampleStart: 32_000, startMS: 2_000) {
+                if $0 == .afterPartialWrite { throw Injected() }
+            })
+        }
+        let audioURL = root.appendingPathComponent(damaged.relativePath)
+        let replacement = try WaveFile.encode(samples: samples.map { $0 + 1 }, sampleRate: 16_000, channels: 1)
+        XCTAssertEqual(replacement.count, damaged.byteCount)
+        XCTAssertNotEqual(WaveFile.sha256(replacement), damaged.sha256)
+        try replacement.write(to: audioURL)
+
+        let store = try RecorderStore(root: root)
+        let beforeStartup = try store.snapshot(completed.id)
+        let startup = try store.recoverInterruptedSessions()
+        XCTAssertEqual(startup.interruptedSessions, 1)
+        XCTAssertEqual(startup.salvagedChunks, 1)
+        XCTAssertEqual(startup.damagedChunks, 0)
+        let recovered = try store.snapshot(incomplete.id)
+        XCTAssertEqual(recovered.session.captureState, .interrupted)
+        XCTAssertEqual(recovered.recordedDurationMS, 4_000)
+        XCTAssertTrue(recovered.gaps.contains { $0.kind == "interruption" && $0.startMS == 4_000 && $0.endMS == nil })
+        let beforeReview = try store.snapshot(completed.id)
+        XCTAssertEqual(beforeReview.cursor, beforeStartup.cursor)
+        XCTAssertEqual(beforeReview.audio.map(\.integrity), ["verified", "verified"])
+        XCTAssertEqual(try store.recordedDurations()[completed.id], 4_000)
+
+        let review = try await store.reviewClosedSession(completed.id) {}
+        XCTAssertEqual(review.damagedChunks, 1)
+        XCTAssertEqual(review.interruptedSessions, 0)
+        let reviewed = try store.snapshot(completed.id)
+        XCTAssertEqual(reviewed.audio.map(\.integrity), ["verified", "damaged"])
+        XCTAssertEqual(reviewed.recordedDurationMS, 2_000)
+        XCTAssertEqual(reviewed.lastDurableEndMS, 2_000)
+        XCTAssertEqual(try store.recordedDurations()[completed.id], 2_000)
+        XCTAssertTrue(reviewed.gaps.contains { $0.kind == "audio_damaged" && $0.startMS == 2_000 && $0.endMS == 4_000 })
+        XCTAssertTrue(reviewed.events.contains { $0.kind == "audio.damaged" && $0.entityID == damaged.id.uuidString })
+        XCTAssertEqual(try store.snapshot(incomplete.id).cursor, recovered.cursor)
+
+        let duplicate = try await store.reviewClosedSession(completed.id) {}
+        XCTAssertEqual(duplicate.damagedChunks, 0)
+        XCTAssertEqual(try store.snapshot(completed.id).cursor, reviewed.cursor)
+    }
+    func testMergeIncludesPendingAudioBeforeIdleReview() throws {
+        let store = try RecorderStore(root: root)
+        let first = try makeSession(store)
+        let run = UUID()
+        _ = try append(store, first, run: run)
+        XCTAssertThrowsError(try append(store, first, run: run, sampleStart: 32_000, startMS: 2_000) {
+            if $0 == .afterRename { throw Injected() }
+        })
+        try store.transition(first.id, to: .interrupted, atMS: 2_000)
+        let second = try makeSession(store)
+        _ = try append(store, second)
+        try store.transition(second.id, to: .ended, atMS: 2_000)
+
+        XCTAssertEqual(try store.snapshot(first.id).recordedDurationMS, 2_000)
+        let merged = try store.mergeSessions([first.id, second.id], title: "복구 후 합치기")
+        XCTAssertEqual(try store.snapshot(first.id).recordedDurationMS, 4_000)
+        XCTAssertEqual(try store.snapshot(merged.id).recordedDurationMS, 6_000)
+    }
     func testRevisionsDeduplicateRejectConflictsAndPreserveHistory() throws {
         let store = try RecorderStore(root: root); let s = try makeSession(store); let id = UUID(); let run = UUID()
         func segment(_ revision: Int,_ text: String,_ state: TranscriptState = .partial) -> TranscriptSegment { TranscriptSegment(id: id,sessionID: s.id,sourceRunID: run,revision: revision,orderKey: 0,startMS: 0,endMS: 1_000,text: text,state: state) }

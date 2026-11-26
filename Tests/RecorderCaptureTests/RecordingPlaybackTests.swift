@@ -107,7 +107,7 @@ final class RecordingPlaybackTests: XCTestCase {
         }
     }
 
-    @MainActor func testMutedSyntheticQueuePlaysAcrossWindowAndPauseGapThenHonorsPauseAndClear() async throws {
+    @MainActor func testMutedMixedFormatQueuePlaysAcrossWindowAndPauseGapThenHonorsPauseAndClear() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("muted-synthetic-playback-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try RecorderStore(root: root)
@@ -121,7 +121,7 @@ final class RecordingPlaybackTests: XCTestCase {
             }
             _ = try store.appendAudio(sessionID: session.id, captureRunID: UUID(), sampleStart: 0,
                 sessionStartMS: starts[index], samples: [Int16](repeating: 0, count: rates[index] * 160 / 1_000),
-                sampleRate: rates[index])
+                sampleRate: rates[index], format: index.isMultiple(of: 2) ? .wav : .opus)
         }
         try store.transition(session.id, to: .ended, atMS: 2_800)
 
@@ -131,7 +131,9 @@ final class RecordingPlaybackTests: XCTestCase {
         guard mutedPlayer.isMuted else { XCTFail("Synthetic playback requires a muted player"); return }
         let controller = RecordingPlaybackController(player: mutedPlayer)
         defer { controller.clear() }
-        controller.load(snapshot: try store.snapshot(session.id), root: root)
+        let snapshot = try store.snapshot(session.id)
+        XCTAssertEqual(snapshot.audio.map(\.verifiedAudioFormat), [.wav, .opus, .wav, .opus, .wav])
+        controller.load(snapshot: snapshot, root: root)
         controller.seek(toMS: 80)
         XCTAssertEqual(controller.positionMS, 80)
         XCTAssertEqual(mutedPlayer.items().count, 3)

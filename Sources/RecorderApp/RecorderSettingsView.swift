@@ -1,5 +1,6 @@
 import SwiftUI
 import RecorderCapture
+import RecorderCore
 
 // Shared only for routing an existing Settings window; recording preferences remain
 // owned by CaptureSessionController and QuickDictation.
@@ -124,6 +125,19 @@ enum RecorderSettingsTab: String, CaseIterable, Identifiable {
                 }
             }.font(.callout)
             Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("녹음 파일 형식", selection: Binding(
+                    get: { model.recordingFileFormat },
+                    set: { model.selectRecordingFileFormat($0) }
+                )) {
+                    Text("Opus (기본)").tag(RecordingFileFormat.opus)
+                    Text("WAV").tag(RecordingFileFormat.wav)
+                }
+                .disabled(!model.canChangeRecordingFileFormat)
+                Text("다음 녹음부터 적용합니다. Opus는 손실 압축으로 용량을 줄이고, WAV는 압축 없이 저장합니다.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Label("음원과 전사는 이 Mac에 보관", systemImage: "internaldrive")
                     .font(.callout).foregroundStyle(.secondary)

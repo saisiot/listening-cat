@@ -8,6 +8,7 @@ import RecorderCore
     @ObservedObject var playback: RecordingPlaybackController
     @State private var showingBookmarks = false
     @State private var showingInfo = false
+    @State private var confirmingCompression = false
     @State private var searchRequest: UInt64 = 0
     @State private var copyRequest: UInt64 = 0
 
@@ -66,13 +67,36 @@ import RecorderCore
             }
             if model.selectedSnapshot != nil, model.captureState != .recording {
                 Divider()
-                PlaybackControls(playback: playback, enabled: model.canUsePlayback, timeline: model.elapsedTimeline)
-                    .padding(.top, 12)
+                HStack(alignment: .top, spacing: 16) {
+                    PlaybackControls(playback: playback, enabled: model.canUsePlayback, timeline: model.elapsedTimeline)
+                    if model.compressingAudio {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("음원 용량 줄이는 중…")
+                        }.font(.caption).foregroundStyle(.secondary).fixedSize()
+                    } else if model.hasCompressibleAudio {
+                        Button("음원 용량 줄이기", systemImage: "arrow.down.right.and.arrow.up.left") {
+                            confirmingCompression = true
+                        }
+                        .font(.caption).buttonStyle(.borderless).fixedSize()
+                        .accessibilityIdentifier("compress-recording-audio")
+                        .disabled(!model.canCompressAudio)
+                    }
+                }.padding(.top, 12)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .alert("음원 용량을 줄일까요?", isPresented: $confirmingCompression, presenting: model.selectedSessionID) { id in
+            Button("취소", role: .cancel) {}
+            Button("음원 용량 줄이기", role: .destructive) {
+                Task { await model.compressAudio(sessionID: id) }
+            }
+        } message: { _ in
+            Text("음원을 Opus로 손실 압축합니다. 변환된 파일이 WAV 원본을 대체하며 원래 음질로 되돌릴 수 없습니다.")
+        }
         .onChange(of: model.selectedSessionID) { _, _ in
             showingBookmarks = false; showingInfo = false
+            confirmingCompression = false
             searchRequest = 0; copyRequest = 0
         }
     }

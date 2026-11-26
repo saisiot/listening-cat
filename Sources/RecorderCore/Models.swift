@@ -15,7 +15,7 @@ public enum RecorderError: Error, CustomStringConvertible {
 public enum CaptureState: String, Codable, Sendable { case recording, paused, interrupted, ended }
 public enum TranscriptState: String, Codable, Sendable { case partial, final, retracted }
 public enum FaultPoint: String, CaseIterable, Sendable {
-    case afterIntent, afterPartialWrite, afterRename, beforeDatabaseCommit, afterDatabaseCommit
+    case afterIntent, afterPartialWrite, beforeRename, afterRename, beforeDatabaseCommit, afterDatabaseCommit
 }
 
 public struct Session: Codable, Equatable, Sendable {
@@ -38,13 +38,16 @@ public struct Session: Codable, Equatable, Sendable {
     public var trashedAt: Date?
     /// Ordered source records for a newly merged record.
     public var sourceSessionIDs: [UUID]?
+    /// Original capture preference. Older records have no preference and resume in WAV.
+    public let recordingFileFormat: RecordingFileFormat?
     public var isTrashed: Bool { trashedAt != nil }
-    public init(title: String, companyID: String = "unclassified", projectID: String = "unclassified", kind: String = "consultation", round: Int = 1) {
+    public init(title: String, companyID: String = "unclassified", projectID: String = "unclassified", kind: String = "consultation", round: Int = 1, recordingFileFormat: RecordingFileFormat? = nil) {
         self.id = UUID(); self.companyID = companyID; self.projectID = projectID
         self.title = title; self.kind = kind; self.round = round
         self.startedAt = Date(); self.timezone = "Asia/Seoul"; self.noticeAcknowledgedAt = nil
         self.generation = UUID(); self.captureState = .recording
         self.transcriptionState = "not_started"; self.centralState = "not_connected"
+        self.recordingFileFormat = recordingFileFormat
     }
 }
 
@@ -190,6 +193,9 @@ public struct RecoveryReport: Codable, Sendable {
     public var interruptedSessions = 0
     public var issues: [String] = []
     public init() {}
+    public var hasFindings: Bool {
+        importedChunks > 0 || salvagedChunks > 0 || damagedChunks > 0 || interruptedSessions > 0 || !issues.isEmpty
+    }
 }
 
 public enum JSONCodec {

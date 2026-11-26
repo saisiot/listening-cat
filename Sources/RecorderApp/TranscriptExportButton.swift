@@ -16,19 +16,28 @@ import RecorderCapture
 
     private func chooseDestination() {
         guard model.canExportTranscript, let id = model.selectedSessionID else { return }
-        let panel = NSSavePanel()
-        panel.title = "전사록 내보내기"
-        panel.message = "전체 전사와 시간 표시를 Markdown(.md) 파일로 저장합니다."
-        panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        let title = model.title.components(separatedBy: CharacterSet(charactersIn: "/:\n\r")).joined(separator: "_")
-        panel.nameFieldStringValue = "\(title.isEmpty ? "전사록" : title).md"
-        let completion: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .OK, let destination = panel.url else { return }
+        chooseMarkdownExportDestination(title: "전사록 내보내기",
+                                        message: "전체 전사와 시간 표시를 Markdown(.md) 파일로 저장합니다.",
+                                        suggestedName: model.title) { destination in
             Task { @MainActor in _ = await model.exportTranscript(sessionID: id, to: destination) }
         }
-        if let window = NSApp.keyWindow { panel.beginSheetModal(for: window, completionHandler: completion) }
-        else { panel.begin(completionHandler: completion) }
     }
+}
+
+@MainActor func chooseMarkdownExportDestination(title: String, message: String, suggestedName: String,
+                                                onSave: @escaping @MainActor (URL) -> Void) {
+    let panel = NSSavePanel()
+    panel.title = title
+    panel.message = message
+    panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+    panel.canCreateDirectories = true
+    panel.isExtensionHidden = false
+    let name = suggestedName.components(separatedBy: CharacterSet(charactersIn: "/:\n\r")).joined(separator: "_")
+    panel.nameFieldStringValue = "\(name.isEmpty ? "전사록" : name).md"
+    let completion: (NSApplication.ModalResponse) -> Void = { response in
+        guard response == .OK, let destination = panel.url else { return }
+        onSave(destination)
+    }
+    if let window = NSApp.keyWindow { panel.beginSheetModal(for: window, completionHandler: completion) }
+    else { panel.begin(completionHandler: completion) }
 }

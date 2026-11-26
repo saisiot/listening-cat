@@ -81,9 +81,16 @@ private final class CaptureFeed: @unchecked Sendable {
     @Published public private(set) var timeContext: RecordingTimeContext?
     @Published public private(set) var bookmarkBusy = false
     @Published public private(set) var bookmarkMessage: String?
+    @Published public private(set) var bookmarkTranscriptMessage: String?
     @Published public private(set) var sessions: [Session] = []
     @Published public private(set) var recordedDurations: [UUID: Int64] = [:]
+    @Published public private(set) var recordingAudioFormats: [UUID: RecordingAudioFormat] = [:]
+    @Published public private(set) var recordingFileFormat: RecordingFileFormat
+    public var compressedAudioSessionIDs: Set<UUID> {
+        Set(recordingAudioFormats.compactMap { $0.value == .wav ? nil : $0.key })
+    }
     @Published public private(set) var exportingTranscript = false
+    @Published public private(set) var compressingAudio = false
     @Published public private(set) var trashedSessions: [Session] = []
     @Published public private(set) var selectedSnapshot: Snapshot?
     @Published public private(set) var managementMessage: String?
@@ -94,6 +101,10 @@ private final class CaptureFeed: @unchecked Sendable {
     public let root: URL
     public let playback = RecordingPlaybackController()
     private var store: RecorderStore?
+    private var initializationTask: Task<Void, Never>?
+    private var libraryReviewTask: Task<Void, Never>?
+    private var recoveryReport = RecoveryReport()
+    private var shuttingDown = false
     private let input = MicrophoneInput()
     private let onlineInput = OnlineMeetingInput()
     private var currentID: UUID?
@@ -113,10 +124,14 @@ private final class CaptureFeed: @unchecked Sendable {
     private var startGeneration: UInt64 = 0
     private var preparationTask: Task<Void, Never>?
     private var importTask: Task<UUID, Error>?
+    private var audioCompressionTask: Task<(AudioCompressionResult, Snapshot?, RecordingAudioFormat?), Error>?
     private var importToken: UUID?
     private var importedSessionID: UUID?
     public var canImportAudio: Bool { canManageRecords }
     public var canExportTranscript: Bool { ready && !busy && !exportingTranscript && currentID != nil && !segments.isEmpty }
+    public var canShareBookmarkTranscript: Bool {
+        ready && !shuttingDown && !busy && !bookmarkBusy && !exportingTranscript && currentID != nil && store != nil && !bookmarks.isEmpty
+    }
     public func recordedDuration(for sessionID: UUID) -> Int64? {
         if currentID == sessionID, writer != nil { return durableMS }
         return recordedDurations[sessionID]
@@ -124,7 +139,14 @@ private final class CaptureFeed: @unchecked Sendable {
     public var isActive: Bool { captureState == .recording || previewing || busy || preparing }
     public var selectedSessionID: UUID? { currentID }
     public var canManageRecords: Bool { ready && !isActive && !bookmarkBusy && captureState != .paused }
+    public var canChangeRecordingFileFormat: Bool { !isActive && captureState != .paused && !shuttingDown }
     public var canUsePlayback: Bool { ready && !isActive && currentID != nil }
+    public var hasCompressibleAudio: Bool {
+        guard captureState == .ended, let snapshot = selectedSnapshot, snapshot.session.id == currentID,
+              snapshot.session.captureState == .ended, !snapshot.session.isTrashed else { return false }
+        return snapshot.audio.contains(where: \.isAudioCompressionCandidate)
+    }
+    public var canCompressAudio: Bool { !shuttingDown && canManageRecords && !exportingTranscript && hasCompressibleAudio }
     public var canStart: Bool { ready && !busy && !bookmarkBusy && !preparing && !previewing && captureState == nil }
     public var canResume: Bool {
         ready && !busy && !bookmarkBusy && !preparing && !previewing
@@ -154,6 +176,7 @@ private final class CaptureFeed: @unchecked Sendable {
 
     public init(root: URL? = nil, preferences: UserDefaults = .standard) {
         self.preferences = preferences
+        self.recordingFileFormat = RecordingFileFormat(rawValue: preferences.string(forKey: "recordingFileFormat") ?? "") ?? .opus
         self.selectedDeviceID = preferences.string(forKey: "preferredMicrophoneDeviceID") ?? ""
         let choice = WhisperModel(rawValue: preferences.string(forKey: "whisperModel") ?? "") ?? .turboQ8
         self.whisperModel = choice; self.whisperModelInstalled = choice.isInstalled
@@ -161,20 +184,41 @@ private final class CaptureFeed: @unchecked Sendable {
         self.root = root ?? FileManager.default.urls(for: .applicationSupportDirectory,in: .userDomainMask)[0].appendingPathComponent("MyRecorder/data",isDirectory: true)
     }
     public func initialize() async {
-        guard !ready else { return }
+        if let initializationTask { await initializationTask.value; return }
+        guard !ready, !shuttingDown else { return }
+        let task = Task { await openLibrary() }
+        initializationTask = task
+        await task.value
+        initializationTask = nil
+    }
+
+    private func openLibrary() async {
+        busy = true; errorMessage = nil
         do {
             let root = self.root
-            let opened = try await Task.detached(priority: .utility) {
+            let (openedStore, initialSessions) = try await Task.detached(priority: .userInitiated) {
                 let store = try RecorderStore(root: root)
-                let report = try store.recover()
-                return (store,report,try store.listSessions(includeTrashed: true))
+                return (store, try store.listSessions(includeTrashed: true))
             }.value
-            store = opened.0; updateLibrary(opened.2)
-            let r = opened.1
-            if r.interruptedSessions + r.importedChunks + r.salvagedChunks + r.damagedChunks > 0 || !r.issues.isEmpty {
-                recoveryText = "복구 확인: 중단 \(r.interruptedSessions)건, 음원 복구 \(r.importedChunks + r.salvagedChunks)개, 손상 \(r.damagedChunks)개. 기록을 선택해 확인하세요."
-            }
+            try Task.checkCancellation()
+            store = openedStore
+            showLibrarySessions(initialSessions)
+
+            let unfinished = initialSessions.contains { !$0.isTrashed && ($0.captureState == .recording || $0.captureState == .paused) }
+            let (report, durations, recoveredSessions, audioFormats) = try await Task.detached(priority: .userInitiated) {
+                let report = unfinished ? try openedStore.recoverInterruptedSessions() : RecoveryReport()
+                let recovered = unfinished ? try openedStore.listSessions(includeTrashed: true) : nil
+                openedStore.recoverAudioCompressions()
+                openedStore.pruneReadSnapshots()
+                return (report, try? openedStore.recordedDurations(), recovered, try? openedStore.recordingAudioFormats())
+            }.value
+            try Task.checkCancellation()
+            if let recoveredSessions { showLibrarySessions(recoveredSessions) }
+            if let durations { recordedDurations = durations }
+            if let audioFormats { recordingAudioFormats = audioFormats }
+            showRecoveryReport(report)
             refreshDevices(); ready = true; busy = false
+            scheduleLibraryReview(initialSessions, store: openedStore)
             let meterTimer = Timer(timeInterval: 0.05,repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.tick() }
             }
@@ -191,7 +235,80 @@ private final class CaptureFeed: @unchecked Sendable {
                     else if self.captureState == .recording { await self.stopRun(to: .interrupted,reason: "Mac 절전으로 녹음이 중단됐습니다.") }
                 }
             }
-        } catch { errorMessage = "저장 폴더를 열지 못했습니다. 다른 실행 중인 녹음 앱이나 디스크 상태를 확인하세요."; busy = false }
+        } catch {
+            store = nil; busy = false
+            if !Task.isCancelled {
+                errorMessage = "저장 폴더를 열지 못했거나 중단된 녹음을 복구할 수 없습니다. 다른 실행 중인 녹음 앱이나 디스크 상태를 확인하세요."
+            }
+        }
+    }
+
+    private var canReviewLibrary: Bool { !shuttingDown && canManageRecords && !playback.isPlaying && !exportingTranscript }
+
+    private func scheduleLibraryReview(_ initialSessions: [Session], store: RecorderStore) {
+        // Unfinished sessions have already had a full recovery above.
+        let ids = initialSessions.reversed().filter {
+            !$0.isTrashed && ($0.captureState == .ended || $0.captureState == .interrupted)
+        }.map(\.id)
+        guard !ids.isEmpty else { return }
+        let waitUntilIdle: @Sendable () async throws -> Void = { [weak self] in
+            try await Task.sleep(for: .milliseconds(30))
+            while let idle = await self?.canReviewLibrary {
+                if idle { return }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            throw CancellationError()
+        }
+        libraryReviewTask = Task(priority: .background) { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            for id in ids {
+                do {
+                    let report = try await store.reviewClosedSession(id, beforeBatch: waitUntilIdle)
+                    guard report.hasFindings else { continue }
+                    self?.showRecoveryReport(report)
+                    try await self?.refreshReviewedRecord(id, store: store, waitUntilIdle: waitUntilIdle)
+                } catch is CancellationError { return }
+                catch {
+                    if self?.errorMessage == nil { self?.errorMessage = "일부 저장된 음원 검사를 완료하지 못했습니다." }
+                }
+            }
+        }
+    }
+
+    private func showRecoveryReport(_ report: RecoveryReport) {
+        guard report.hasFindings else { return }
+        recoveryReport.interruptedSessions += report.interruptedSessions
+        recoveryReport.importedChunks += report.importedChunks
+        recoveryReport.salvagedChunks += report.salvagedChunks
+        recoveryReport.damagedChunks += report.damagedChunks
+        let r = recoveryReport
+        if r.interruptedSessions + r.importedChunks + r.salvagedChunks + r.damagedChunks == 0 {
+            recoveryText = "누락 구간이나 확인이 필요한 음원이 있습니다. 기록을 선택해 확인하세요."
+        } else {
+            recoveryText = "복구 확인: 중단 \(r.interruptedSessions)건, 음원 복구 \(r.importedChunks + r.salvagedChunks)개, 손상 \(r.damagedChunks)개. 기록을 선택해 확인하세요."
+        }
+    }
+
+    private func refreshReviewedRecord(
+        _ id: UUID, store: RecorderStore, waitUntilIdle: @Sendable () async throws -> Void
+    ) async throws {
+        while true {
+            try await waitUntilIdle()
+            let selected = currentID == id
+            let (duration, snapshot, format) = try await Task.detached(priority: .background) {
+                let snapshot = selected ? try store.snapshot(id) : nil
+                let format = try store.recordingAudioFormats(sessionID: id)[id]
+                return (try snapshot?.recordedDurationMS ?? store.recordedDuration(for: id), snapshot, format)
+            }.value
+            try Task.checkCancellation()
+            guard canReviewLibrary, selected == (currentID == id) else { continue }
+            if let snapshot, let shown = selectedSnapshot, snapshot.cursor.sequence > shown.cursor.sequence {
+                refreshSelectedAudio(snapshot)
+            }
+            setAudioFormat(format, for: id)
+            recordedDurations[id] = duration
+            return
+        }
     }
     /// Reserves microphone use for quick dictation without creating a stored session.
     public func acquireDictationInput() -> Bool {
@@ -206,6 +323,11 @@ private final class CaptureFeed: @unchecked Sendable {
         guard ready, !isActive, id.isEmpty || devices.contains(where: { $0.id == id }) else { return }
         selectedDeviceID = id
         preferences.set(id, forKey: "preferredMicrophoneDeviceID")
+    }
+    public func selectRecordingFileFormat(_ format: RecordingFileFormat) {
+        guard canChangeRecordingFileFormat, recordingFileFormat != format else { return }
+        recordingFileFormat = format
+        preferences.set(format.rawValue, forKey: "recordingFileFormat")
     }
     public func refreshDevices() {
         guard captureState != .recording, !previewing else { return }
@@ -294,6 +416,7 @@ private final class CaptureFeed: @unchecked Sendable {
         phase = message
         if let id = update.sessionID, currentID != id {
             playback.clear(); selectedSnapshot = nil; bookmarks = []; timeContext = nil; elapsedTimeline = nil
+            bookmarkTranscriptMessage = nil
             currentID = id; captureState = .ended; title = URL(fileURLWithPath: update.filename).deletingPathExtension().lastPathComponent
             segments = []; currentSegments = [:]; elapsedMS = 0; durableMS = 0
             storageText = "오디오 파일 저장 중"; speechText = "파일 전사 준비"
@@ -443,6 +566,11 @@ private final class CaptureFeed: @unchecked Sendable {
             guard startGeneration == generation, !Task.isCancelled else { throw CancellationError() }
             if resume {
                 guard let id = currentID else { throw RecorderError.invalid("No session to continue") }
+                if captureState != .paused {
+                    let report = try await Task.detached(priority: .userInitiated) { try store.recoverPendingAudio(in: id) }.value
+                    guard startGeneration == generation, !Task.isCancelled else { throw CancellationError() }
+                    showRecoveryReport(report)
+                }
                 let value = try store.snapshot(id)
                 if value.session.captureState == .ended {
                     // Rebuild the host clock from the saved ending, including time while the app was closed.
@@ -455,18 +583,23 @@ private final class CaptureFeed: @unchecked Sendable {
                     try store.transition(id,to: .recording,atMS: elapsedMS)
                 }
             } else {
-                let session = try store.createSession(title: title,companyID: companyID.isEmpty ? "unclassified" : companyID,projectID: projectID.isEmpty ? "unclassified" : projectID)
+                let session = try store.createSession(title: title,companyID: companyID.isEmpty ? "unclassified" : companyID,projectID: projectID.isEmpty ? "unclassified" : projectID,
+                                                      recordingFileFormat: recordingFileFormat)
                 currentID = session.id; originHost = Self.hostNow(); elapsedMS = 0; durableMS = 0
                 segments = []; currentSegments = [:]; speechFailed = false
                 bookmarks = []; timeContext = nil; bookmarkMessage = nil
+                bookmarkTranscriptMessage = nil
             }
             guard let id = currentID else { throw RecorderError.invalid("No session") }
-            updateElapsedTimeline(try store.snapshot(id))
+            let recording = try store.snapshot(id)
+            updateElapsedTimeline(recording)
             activeToken = token
             let writer = RecordingWriter(store: store,sessionID: id,deviceID: mode.sourceID(microphoneID: device.id),originHostSeconds: originHost,minimumOffsetMS: elapsedMS, transcriptionModel: speechReady && engine == .whisper ? whisperModel : nil,
                 transcriptionEngine: speechReady ? engine : nil,
+                fileFormat: recording.session.recordingFileFormat ?? .wav,
                 onCaptureRun: { [weak self] in Task { @MainActor in await self?.refreshTimeContext(token: token) } },
                 onCommit: { [weak self] chunk in Task { @MainActor in self?.didCommit(chunk,token: token) } },
+                onOpusFallback: { [weak self] in Task { @MainActor in self?.showOpusFallback(token: token) } },
                 onStorageFailure: { [weak self] message in Task { @MainActor in self?.recordingFailure(message,token: token) } },
                 onTranscriptFailure: { [weak self] message in Task { @MainActor in self?.transcriptionFailure(message,token: token) } },
                 onTranscript: { [weak self] changes in Task { @MainActor in self?.didTranscribe(changes,token: token) } })
@@ -541,6 +674,7 @@ private final class CaptureFeed: @unchecked Sendable {
     private func changeBookmarks(sessionID: UUID, store: RecorderStore, live: Bool, removing: Bool = false,
                                  operation: @escaping @Sendable () throws -> Void) async {
         bookmarkBusy = true; bookmarkMessage = nil
+        bookmarkTranscriptMessage = nil
         defer { bookmarkBusy = false }
         do {
             let result = try await Task.detached {
@@ -584,8 +718,15 @@ private final class CaptureFeed: @unchecked Sendable {
 
     private func didCommit(_ chunk: AudioChunk,token: UUID) {
         guard activeToken == token else { return }
+        if let format = chunk.verifiedAudioFormat {
+            setAudioFormat(recordingAudioFormats[chunk.sessionID]?.combining(format) ?? format, for: chunk.sessionID)
+        }
         durableMS += chunk.durationMS
         storageText = "현장 저장 확인 \(Self.time(durableMS)) · 마지막 \(Self.time(displayedPositionMS(chunk.sessionStartMS + chunk.durationMS)))"
+    }
+    private func showOpusFallback(token: UUID) {
+        guard activeToken == token else { return }
+        errorMessage = "Opus 인코딩에 실패해 이번 녹음 구간을 WAV로 이어서 저장합니다."
     }
     private func didTranscribe(_ changes: [TranscriptSegment],token: UUID) {
         guard activeToken == token else { return }
@@ -622,6 +763,7 @@ private final class CaptureFeed: @unchecked Sendable {
             }.value
             captureState = .ended; phase = "종료"
             let value = result.0
+            updateAudioFormat(value)
             selectedSnapshot = value; updateElapsedTimeline(value); bookmarks = value.bookmarks; timeContext = value.timeContext; playback.load(snapshot: value, root: root)
             updateLibrary(result.1, durations: result.2)
         } catch { errorMessage = "종료 상태를 저장하지 못했습니다." }
@@ -662,6 +804,7 @@ private final class CaptureFeed: @unchecked Sendable {
         } else { refreshed = nil }
         if let (snapshot, all, durations) = refreshed {
             updateLibrary(all, durations: durations)
+            updateAudioFormat(snapshot)
             selectedSnapshot = snapshot; updateElapsedTimeline(snapshot); bookmarks = snapshot.bookmarks; timeContext = snapshot.timeContext; playback.load(snapshot: snapshot, root: root)
             durableMS = snapshot.recordedDurationMS; segments = snapshot.segments
             currentSegments = Dictionary(uniqueKeysWithValues: segments.map { ($0.id,$0) })
@@ -682,6 +825,7 @@ private final class CaptureFeed: @unchecked Sendable {
         importStatus = nil; importedSessionID = nil
         playback.clear(); selectedSnapshot = nil
         bookmarks = []; timeContext = nil; elapsedTimeline = nil; bookmarkMessage = nil
+        bookmarkTranscriptMessage = nil
         currentID = nil; captureState = nil; title = "새 녹음"; companyID = ""; projectID = ""
         segments = []; currentSegments = [:]; durableMS = 0; elapsedMS = 0; originHost = 0
         speechFailed = false; errorMessage = nil; managementMessage = nil
@@ -697,14 +841,31 @@ private final class CaptureFeed: @unchecked Sendable {
         } catch { errorMessage = "기록을 불러오지 못했습니다." }
     }
     private func updateLibrary(_ all: [Session], durations: [UUID: Int64]? = nil) {
-        sessions = all.filter { !$0.isTrashed }; trashedSessions = all.filter(\.isTrashed)
+        showLibrarySessions(all)
         if let durations = durations ?? (try? store?.recordedDurations()) { recordedDurations = durations }
+    }
+    private func showLibrarySessions(_ all: [Session]) {
+        sessions = all.filter { !$0.isTrashed }; trashedSessions = all.filter(\.isTrashed)
+    }
+    private func updateAudioFormat(_ snapshot: Snapshot) {
+        var format: RecordingAudioFormat?
+        for chunk in snapshot.audio {
+            guard let chunkFormat = chunk.verifiedAudioFormat else { continue }
+            format = format?.combining(chunkFormat) ?? chunkFormat
+            if format == .mixed { break }
+        }
+        setAudioFormat(format, for: snapshot.session.id)
+    }
+    private func setAudioFormat(_ format: RecordingAudioFormat?, for id: UUID) {
+        if recordingAudioFormats[id] != format { recordingAudioFormats[id] = format }
     }
     private func showSnapshot(_ value: Snapshot) {
         let session = value.session
+        updateAudioFormat(value)
         if importToken == nil, importedSessionID != session.id { importStatus = nil }
         selectedSnapshot = value
         bookmarks = value.bookmarks; timeContext = value.timeContext; bookmarkMessage = nil
+        bookmarkTranscriptMessage = nil
         currentID = session.id; captureState = session.captureState; title = session.title
         recordingMode = .restored(from: value)
         companyID = session.companyID == "unclassified" ? "" : session.companyID
@@ -720,6 +881,53 @@ private final class CaptureFeed: @unchecked Sendable {
         speechText = "전사 상태: \(session.transcriptionState)"; speechFailed = session.transcriptionState == "failed"
         storageText = "확인된 음원 \(Self.time(durableMS)) · 누락/중단 표시 \(value.gaps.count)개"
         playback.load(snapshot: value, root: root)
+    }
+    private func refreshSelectedAudio(_ snapshot: Snapshot) {
+        selectedSnapshot = snapshot
+        updateElapsedTimeline(snapshot)
+        durableMS = snapshot.recordedDurationMS
+        storageText = "확인된 음원 \(Self.time(durableMS)) · 누락/중단 표시 \(snapshot.gaps.count)개"
+        playback.load(snapshot: snapshot, root: root, preservingPosition: true)
+    }
+    public func compressAudio(sessionID: UUID) async {
+        guard currentID == sessionID, canCompressAudio, let store else { return }
+        busy = true; compressingAudio = true
+        playback.pause(); errorMessage = nil; managementMessage = nil
+        let task = Task.detached(priority: .utility) {
+            let result = try store.compressAudio(sessionID: sessionID)
+            let snapshot = try? store.snapshot(sessionID)
+            let format = snapshot == nil ? (try? store.recordingAudioFormats(sessionID: sessionID))?[sessionID] : nil
+            return (result, snapshot, format)
+        }
+        audioCompressionTask = task
+        defer { audioCompressionTask = nil; compressingAudio = false; busy = false }
+        do {
+            let (result, snapshot, format) = try await task.value
+            guard !shuttingDown else { return }
+            if let snapshot { updateAudioFormat(snapshot) }
+            else if result.didCompress { setAudioFormat(format, for: sessionID) }
+            if let snapshot, result.didCompress || snapshot.cursor.sequence != selectedSnapshot?.cursor.sequence {
+                refreshSelectedAudio(snapshot)
+                recordedDurations[sessionID] = snapshot.recordedDurationMS
+            } else if snapshot == nil, result.didCompress {
+                playback.clear()
+                selectedSnapshot = nil
+                errorMessage = "음원은 변환됐습니다. 재생하려면 목록에서 이 기록을 다시 선택해 주세요."
+            }
+            if result.didCompress {
+                let before = ByteCountFormatter.string(fromByteCount: result.bytesBefore, countStyle: .file)
+                let after = ByteCountFormatter.string(fromByteCount: result.bytesAfter, countStyle: .file)
+                managementMessage = "음원 용량을 줄였습니다. \(before) → \(after)"
+            } else {
+                managementMessage = "용량을 줄일 수 있는 음원이 없습니다."
+            }
+            if result.maintenancePending {
+                let notice = "일부 원본 파일 정리 또는 내보내기 사본 갱신이 남아 있습니다."
+                errorMessage = errorMessage.map { "\($0) \(notice)" } ?? notice
+            }
+        } catch {
+            if !shuttingDown { errorMessage = "음원 용량을 줄이지 못했습니다. \(error)" }
+        }
     }
     /// Metadata-only updates keep the playback position and loaded audio intact.
     @discardableResult public func renameRecord(_ id: UUID, title: String) async -> Bool {
@@ -807,6 +1015,39 @@ private final class CaptureFeed: @unchecked Sendable {
             return false
         }
     }
+    @discardableResult public func exportBookmarkTranscript(sessionID: UUID, to destination: URL) async -> Bool {
+        guard canShareBookmarkTranscript, currentID == sessionID, let store else { return false }
+        exportingTranscript = true
+        bookmarkTranscriptMessage = nil
+        defer { exportingTranscript = false }
+        let access = destination.startAccessingSecurityScopedResource()
+        defer { if access { destination.stopAccessingSecurityScopedResource() } }
+        do {
+            try await Task.detached(priority: .utility) { try store.exportBookmarkMarkdown(sessionID, to: destination) }.value
+            if currentID == sessionID { bookmarkTranscriptMessage = "\(destination.lastPathComponent) 파일로 저장했습니다." }
+            return true
+        } catch {
+            if currentID == sessionID { bookmarkTranscriptMessage = "중요 지점 전사를 저장하지 못했습니다. 저장 위치와 쓰기 권한을 확인하세요." }
+            return false
+        }
+    }
+    @discardableResult public func copyBookmarkTranscript(sessionID: UUID, to pasteboard: NSPasteboard = .general) async -> Bool {
+        guard canShareBookmarkTranscript, currentID == sessionID, let store else { return false }
+        exportingTranscript = true
+        bookmarkTranscriptMessage = nil
+        defer { exportingTranscript = false }
+        do {
+            let markdown = try await Task.detached(priority: .utility) { try store.bookmarkMarkdown(sessionID) }.value
+            guard !shuttingDown, currentID == sessionID else { return false }
+            pasteboard.clearContents()
+            let copied = pasteboard.setString(markdown, forType: .string)
+            bookmarkTranscriptMessage = copied ? "중요 지점 전사를 클립보드에 복사했습니다." : "클립보드에 복사하지 못했습니다."
+            return copied
+        } catch {
+            if currentID == sessionID { bookmarkTranscriptMessage = "중요 지점 전사를 불러오지 못했습니다." }
+            return false
+        }
+    }
     public func exportCurrent() async {
         guard let id = currentID, let store else { return }
         do {
@@ -843,7 +1084,13 @@ private final class CaptureFeed: @unchecked Sendable {
         // Paused wall-clock offsets are computed on resume/finish, not published every tick.
     }
     public func shutdown() async {
+        shuttingDown = true
+        initializationTask?.cancel()
+        libraryReviewTask?.cancel()
+        if let initializationTask { await initializationTask.value }
+        if let libraryReviewTask { await libraryReviewTask.value; self.libraryReviewTask = nil }
         if let task = modelPreparationTask { task.cancel(); _ = try? await task.value }
+        if let audioCompressionTask { _ = try? await audioCompressionTask.value }
         playback.clear()
         if let importTask { importTask.cancel(); _ = try? await importTask.value }
         if let preparationTask { preparationTask.cancel(); await preparationTask.value }
@@ -879,6 +1126,7 @@ private final class CaptureFeed: @unchecked Sendable {
         sessions = [lecture, project, current]; currentID = current.id
         title = current.title; elapsedMS = 7_398_000; durableMS = 7_396_000
         recordedDurations = [lecture.id: 2_520_000, project.id: 4_320_000, current.id: durableMS]
+        recordingAudioFormats = [lecture.id: .opus, project.id: .wav, current.id: .mixed]
         devices = [AudioInputDevice(id: "synthetic-preview", name: "MacBook 마이크", hardwareID: 0)]
         selectedDeviceID = "synthetic-preview"
         let texts = ["오늘은 시범 적용할 업무와 담당자를 정하겠습니다.",

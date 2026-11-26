@@ -71,6 +71,7 @@ public final class RecordingWriter: @unchecked Sendable {
     private var transcriptIngressFailed = false
     private let capacity: Int
     private var storageFailed = false // only queue
+    private var fileFormat: RecordingFileFormat // only queue
     private var transcriptFailed = false // only queue
     private var sampleRate: Int?
     private var firstHost: Double?
@@ -80,24 +81,28 @@ public final class RecordingWriter: @unchecked Sendable {
     private var pending: [Int16] = []
     private var mapper: StreamingTranscriptMapper?
     private let onCommit: @Sendable (AudioChunk) -> Void
+    private let onOpusFallback: @Sendable () -> Void
     private let onStorageFailure: @Sendable (String) -> Void
     private let onTranscriptFailure: @Sendable (String) -> Void
     private let onTranscript: @Sendable ([TranscriptSegment]) -> Void
 
     public init(store: RecorderStore, sessionID: UUID, deviceID: String, originHostSeconds: Double, minimumOffsetMS: Int64 = 0, capacity: Int = 64, transcriptionModel: WhisperModel? = nil,
                 transcriptionEngine: TranscriptionEngine? = nil, clockReference: RecordingClockReference = .now(),
+                fileFormat: RecordingFileFormat = .wav,
                 onCaptureRun: @escaping @Sendable () -> Void = {},
                 onCommit: @escaping @Sendable(AudioChunk)->Void = { _ in },
+                onOpusFallback: @escaping @Sendable () -> Void = {},
                 onStorageFailure: @escaping @Sendable(String)->Void = { _ in },
                 onTranscriptFailure: @escaping @Sendable(String)->Void = { _ in },
                 onTranscript: @escaping @Sendable([TranscriptSegment])->Void = { _ in }) {
         self.transcriptionModel = transcriptionModel
         self.transcriptionEngine = transcriptionEngine ?? (transcriptionModel == nil ? nil : .whisper)
+        self.fileFormat = fileFormat
         self.clockReference = clockReference; self.onCaptureRun = onCaptureRun
         self.store = store; self.sessionID = sessionID; self.deviceID = deviceID
         self.originHostSeconds = originHostSeconds; self.minimumOffsetMS = minimumOffsetMS
         self.capacity = max(1,capacity); self.queue = DispatchQueue(label: "local.my-recorder.writer.\(sessionID)",qos: .userInitiated)
-        self.onCommit = onCommit; self.onStorageFailure = onStorageFailure
+        self.onCommit = onCommit; self.onOpusFallback = onOpusFallback; self.onStorageFailure = onStorageFailure
         self.onTranscriptFailure = onTranscriptFailure; self.onTranscript = onTranscript
     }
     /// false means the caller must stop capture. No buffer is silently dropped.
@@ -157,7 +162,12 @@ public final class RecordingWriter: @unchecked Sendable {
         }
         let chunk = try store.appendAudio(sessionID: sessionID,captureRunID: runID,sampleStart: committedFrames,
             sessionStartMS: runOffsetMS + committedFrames * 1_000 / Int64(rate),samples: Array(pending.prefix(count)),sampleRate: rate,
-            recordedAt: try clockReference.date(forHostSeconds: (firstHost ?? originHostSeconds) + Double(committedFrames) / Double(rate)))
+            recordedAt: try clockReference.date(forHostSeconds: (firstHost ?? originHostSeconds) + Double(committedFrames) / Double(rate)),
+            format: fileFormat)
+        if fileFormat == .opus, chunk.verifiedAudioFormat == .wav {
+            fileFormat = .wav
+            onOpusFallback()
+        }
         pending.removeFirst(count); committedFrames += Int64(count)
         onCommit(chunk)
     }

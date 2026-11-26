@@ -78,7 +78,10 @@ enum RecordLibraryIndex {
                             ForEach(section.sessions, id: \.id) { session in recordRow(session) }
                         }
                     }
-                    if sections.isEmpty {
+                    if sections.isEmpty && !model.ready && model.busy {
+                        ProgressView("기록 불러오는 중")
+                            .controlSize(.small).font(.caption).padding(9)
+                    } else if sections.isEmpty && (model.ready || model.errorMessage == nil) {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                  ? (showingTrash ? "휴지통이 비어 있습니다." : "아직 저장된 기록이 없습니다.")
@@ -221,6 +224,10 @@ enum RecordLibraryIndex {
                         }
                         Text(duration.map { CaptureSessionController.time($0) } ?? "길이 확인 중")
                             .monospacedDigit().accessibilityIdentifier("record-duration-\(session.id.uuidString)")
+                        if let format = model.recordingAudioFormats[session.id] {
+                            Text("·")
+                            audioFormatLabel(format)
+                        }
                         if session.sourceSessionIDs != nil { Image(systemName: "square.stack").help("합친 기록") }
                     }.font(.system(size: 11)).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -242,6 +249,17 @@ enum RecordLibraryIndex {
                     .disabled(!model.canManageRecords || !canEdit)
             }
         }
+    }
+
+    private func audioFormatLabel(_ format: RecordingAudioFormat) -> some View {
+        let label: String
+        let description: String
+        switch format {
+        case .opus: (label, description) = ("Opus", "Opus 압축 음원")
+        case .wav: (label, description) = ("WAV", "WAV 무손실 음원")
+        case .mixed: (label, description) = ("혼합", "Opus + WAV")
+        }
+        return Text(label).help(description).accessibilityLabel(description)
     }
 
     private var managementControls: some View {
@@ -284,7 +302,12 @@ enum RecordLibraryIndex {
         return day.formatted(.dateTime.month(.wide).day())
     }
     private func stateLabel(_ state: CaptureState) -> String {
-        switch state { case .recording: "녹음 중"; case .paused: "일시정지"; case .interrupted: "중단됨"; case .ended: "종료" }
+        switch state {
+        case .recording: model.ready ? "녹음 중" : "복구 확인 중"
+        case .paused: model.ready ? "일시정지" : "복구 확인 중"
+        case .interrupted: "중단됨"
+        case .ended: "종료"
+        }
     }
 }
 

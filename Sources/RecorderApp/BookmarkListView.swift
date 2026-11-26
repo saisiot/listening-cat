@@ -9,7 +9,8 @@ import RecorderCapture
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if model.selectedSessionID != nil {
+            if let sessionID = model.selectedSessionID {
+                transcriptActions(sessionID: sessionID)
                 HStack(spacing: 10) {
                     TextField("메모를 남겨 보세요", text: $label)
                         .textFieldStyle(.plain).padding(10)
@@ -68,5 +69,30 @@ import RecorderCapture
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .onChange(of: model.selectedSessionID) { _, _ in label = "" }
+    }
+
+    private func transcriptActions(sessionID: UUID) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Button("Markdown 내보내기", systemImage: "square.and.arrow.up") {
+                    guard model.canShareBookmarkTranscript, model.selectedSessionID == sessionID else { return }
+                    chooseMarkdownExportDestination(title: "중요 지점 전사 내보내기",
+                                                    message: "모든 중요 지점의 전사를 Markdown(.md) 파일로 저장합니다.",
+                                                    suggestedName: "\(model.title) - 중요 지점") { destination in
+                        Task { await model.exportBookmarkTranscript(sessionID: sessionID, to: destination) }
+                    }
+                }
+                .accessibilityIdentifier("export-bookmark-transcript")
+                Button("클립보드 복사", systemImage: "doc.on.doc") {
+                    Task { await model.copyBookmarkTranscript(sessionID: sessionID) }
+                }
+                .accessibilityIdentifier("copy-bookmark-transcript")
+            }.disabled(!model.canShareBookmarkTranscript)
+            Text("모든 중요 지점의 앞 2분과 뒤 1분에 해당하는 저장된 전사를 모읍니다.")
+                .font(.caption).foregroundStyle(.secondary)
+            if let message = model.bookmarkTranscriptMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }

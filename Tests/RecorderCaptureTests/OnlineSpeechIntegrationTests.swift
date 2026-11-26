@@ -21,7 +21,7 @@ final class OnlineSpeechIntegrationTests: XCTestCase, @unchecked Sendable {
         let file = try AVAudioFile(forReading: url)
         let sourceRate = file.processingFormat.sampleRate
         let writer = RecordingWriter(store: store, sessionID: session.id, deviceID: "online-meeting:synthetic",
-            originHostSeconds: 100, onStorageFailure: { XCTFail($0) }, onTranscriptFailure: { XCTFail($0) })
+            originHostSeconds: 100, fileFormat: .opus, onStorageFailure: { XCTFail($0) }, onTranscriptFailure: { XCTFail($0) })
         let speech = LocalSpeechStream()
         try await speech.start(sampleRate: AlignedAudioMixer.sampleRate,
             onResult: { writer.receiveTranscript($0) }, onFailure: { XCTFail($0) })
@@ -60,7 +60,7 @@ final class OnlineSpeechIntegrationTests: XCTestCase, @unchecked Sendable {
         let snapshot = try store.snapshot(session.id)
         let expectedFrames = Int64((Double(file.length) * AlignedAudioMixer.sampleRate / sourceRate).rounded(.up))
         XCTAssertEqual(snapshot.audio.reduce(0) { $0 + $1.sampleCount }, expectedFrames)
-        XCTAssertTrue(snapshot.audio.allSatisfy { $0.sampleRate == 48_000 })
+        XCTAssertTrue(snapshot.audio.allSatisfy { $0.sampleRate == 48_000 && $0.verifiedAudioFormat == .opus })
         XCTAssertEqual(snapshot.session.captureState, .ended)
         XCTAssertEqual(snapshot.session.transcriptionState, "processed")
         XCTAssertFalse(snapshot.segments.isEmpty)
